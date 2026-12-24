@@ -134,6 +134,10 @@ func (e Executor) executeSteps(ctx context.Context, steps []Step) ([]Result, err
 		result, err := e.runWithTimeout(ctx, runner, step.Command)
 		result.Step = step.Name
 		if err != nil {
+			if absent, absentErr := e.treatAbsentDeleteAsDone(step, result, err); absentErr == nil {
+				results = append(results, absent)
+				continue
+			}
 			recovered, ok, recErr := e.recoverExistingObject(ctx, runner, step, result, err)
 			recovered.Step = step.Name
 			if ok {
@@ -170,6 +174,46 @@ func (e Executor) runWithTimeout(ctx context.Context, runner Runner, command Com
 	defer cancel()
 
 	return runner.Run(stepCtx, command)
+}
+
+// treatAbsentDeleteAsDone turns a failed delete step into a skipped result
+// when tc reports that the target does not exist. Removal is meant to be
+// idempotent: a limit that was applied for one mode (say, limit) is removed by
+// deleting the attachments of every mode it could have (limit and unlimited),
+// so at least one of those deletes always targets something absent. Without
+// this the first absent target aborted the plan and left the real filter in
+// place. The original tc stderr is kept on the result so the report still
+// shows that nothing was there.
+func (e Executor) treatAbsentDeleteAsDone(step Step, result Result, runErr error) (Result, error) {
+	if !strings.HasPrefix(step.Name, "delete-") {
+		return Result{}, runErr
+	}
+	if !tcReportsAbsent(result.Stderr) {
+		return Result{}, runErr
+	}
+
+	result.Error = ""
+	result.Skipped = true
+	return result, nil
+}
+
+// tcReportsAbsent matches the ways tc says a qdisc, class, or filter is not
+// there: "Filter with specified priority/protocol not found", "Cannot find
+// specified flow", "RTNETLINK answers: No such file or directory".
+func tcReportsAbsent(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	for _, marker := range []string{
+		"not found",
+		"no such file or directory",
+		"cannot find",
+		"cannot delete object that does not exist",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // recoverExistingObject attempts to treat an idempotent apply step that failed
@@ -252,17 +296,15 @@ func (e Executor) recoverExistingObject(ctx context.Context, runner Runner, step
 // reinspectDevice reads the current tc state for a device using the provided
 // runner and tc binary, bounding each read with the executor's per-step timeout.
 func (e Executor) reinspectDevice(ctx context.Context, runner Runner, binary string, device string) (Snapshot, error) {
-	steps := buildInspectSteps(binary, device)
-	results := make([]Result, 0, len(steps))
-	for _, step := range steps {
-		result, err := e.runWithTimeout(ctx, runner, step.Command)
-		result.Step = step.Name
-		if err != nil {
-			return Snapshot{}, err
-		}
-		results = append(results, result)
-	}
+	// Bounded like any other step, and read through the same path as the
+	// inspector, including the plain-text retry for malformed tc JSON.
+	ctx, cancel := context.WithTimeout(ctx, e.stepTimeout())
+	defer cancel()
 
+	results, err := readDeviceState(ctx, runner, binary, device)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	return ParseSnapshot(device, results)
 }
 

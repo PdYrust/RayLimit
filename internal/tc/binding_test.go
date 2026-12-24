@@ -179,3 +179,11 @@ func TestBindSubjectInboundAndOutbound(t *testing.T) {
 		})
 	}
 }
+
+// markedBindingTestSession is bindingTestSession for a runtime whose inbounds
+// share a socket mark, which is what `--ip all` needs to be concrete.
+func markedBindingTestSession() discovery.Session {
+	session := bindingTestSession()
+	session.Runtime.SocketMark = 255
+	return session
+}

@@ -15,13 +15,22 @@ import (
 type DirectAttachmentClassifier string
 
 const (
-	DirectAttachmentClassifierU32      DirectAttachmentClassifier = "u32"
+	DirectAttachmentClassifierU32 DirectAttachmentClassifier = "u32"
+	// DirectAttachmentClassifierFw classifies on the packet mark Xray sets
+	// through streamSettings.sockopt.mark. It is the only classifier that
+	// scopes a shared `--ip all` baseline to one runtime: on a device shared
+	// with other services, anything broader would shape them too.
+	DirectAttachmentClassifierFw DirectAttachmentClassifier = "fw"
+	// DirectAttachmentClassifierMatchAll classifies every packet on the
+	// device. No build installs it any more, because it throttled the whole
+	// host; it stays recognised so state left by an older build can be read
+	// and removed.
 	DirectAttachmentClassifierMatchAll DirectAttachmentClassifier = "matchall"
 )
 
 func (c DirectAttachmentClassifier) Valid() bool {
 	switch c {
-	case DirectAttachmentClassifierU32, DirectAttachmentClassifierMatchAll:
+	case DirectAttachmentClassifierU32, DirectAttachmentClassifierFw, DirectAttachmentClassifierMatchAll:
 		return true
 	default:
 		return false
@@ -44,6 +53,12 @@ func (d DirectAttachmentDisposition) Valid() bool {
 	}
 }
 
+// allClientIPMissingMarkReason explains why a shared `--ip all` baseline
+// could not be made concrete. Without a socket mark there is no way to tell
+// this runtime's packets from any other traffic on the device, and the only
+// filter that would match is one that throttles the whole host.
+const allClientIPMissingMarkReason = "the shared --ip all baseline requires every Xray inbound to carry the same non-zero streamSettings.sockopt.mark; without it there is no way to shape only this runtime rather than the whole device"
+
 // DirectAttachmentRule captures one concrete tc filter rule for a direct
 // limiter subject.
 type DirectAttachmentRule struct {
@@ -51,11 +66,13 @@ type DirectAttachmentRule struct {
 	Classifier  DirectAttachmentClassifier  `json:"classifier,omitempty"`
 	Disposition DirectAttachmentDisposition `json:"disposition,omitempty"`
 	MatchField  AttachmentMatchField        `json:"match_field,omitempty"`
-	Preference  uint32                      `json:"preference"`
-	ClassID     string                      `json:"class_id,omitempty"`
-	Readiness   BindingReadiness            `json:"readiness"`
-	Confidence  BindingConfidence           `json:"confidence"`
-	Reason      string                      `json:"reason,omitempty"`
+	// Mark is the packet mark the fw classifier matches on.
+	Mark       uint32            `json:"mark,omitempty"`
+	Preference uint32            `json:"preference"`
+	ClassID    string            `json:"class_id,omitempty"`
+	Readiness  BindingReadiness  `json:"readiness"`
+	Confidence BindingConfidence `json:"confidence"`
+	Reason     string            `json:"reason,omitempty"`
 }
 
 func (r DirectAttachmentRule) Validate() error {
@@ -88,8 +105,11 @@ func (r DirectAttachmentRule) Validate() error {
 		if r.Identity.NormalizedIPAggregation() != policy.IPAggregationModeShared {
 			return errors.New("all-client-ip direct attachment rules currently support only shared ip_aggregation")
 		}
-		if r.Classifier != DirectAttachmentClassifierMatchAll {
-			return errors.New("all-client-ip direct attachment rules require the matchall classifier")
+		if r.Classifier != DirectAttachmentClassifierFw && r.Classifier != DirectAttachmentClassifierMatchAll {
+			return errors.New("all-client-ip direct attachment rules require the fw classifier (or the legacy matchall classifier)")
+		}
+		if r.Classifier == DirectAttachmentClassifierFw && r.Mark == 0 {
+			return errors.New("fw direct attachment rules require a non-zero packet mark")
 		}
 		if r.Disposition != DirectAttachmentDispositionClassify {
 			return errors.New("all-client-ip direct attachment rules must classify into a tc class")
@@ -376,18 +396,28 @@ func BuildDirectAttachmentExecution(binding Binding, scope Scope, mode limiter.D
 			return execution, nil
 		}
 
+		if binding.Identity.SocketMark == 0 {
+			execution.Reason = allClientIPMissingMarkReason
+			if err := execution.Validate(); err != nil {
+				return DirectAttachmentExecution{}, err
+			}
+			return execution, nil
+		}
+
 		rule := DirectAttachmentRule{
 			Identity: TrafficIdentity{
 				Kind:          IdentityKindAllClientIP,
 				IPAggregation: binding.Identity.NormalizedIPAggregation(),
+				SocketMark:    binding.Identity.SocketMark,
 			},
-			Classifier:  DirectAttachmentClassifierMatchAll,
+			Classifier:  DirectAttachmentClassifierFw,
 			Disposition: DirectAttachmentDispositionClassify,
+			Mark:        binding.Identity.SocketMark,
 			Preference:  deriveBaselineAttachmentPreference(classID, scope.Direction),
 			ClassID:     strings.TrimSpace(classID),
 			Readiness:   BindingReadinessReady,
 			Confidence:  binding.Confidence,
-			Reason:      "matchall baseline rule targets the selected tc class",
+			Reason:      "fw baseline rule classifies this runtime's marked packets into the selected tc class",
 		}
 		if err := rule.Validate(); err != nil {
 			return DirectAttachmentExecution{}, fmt.Errorf("invalid direct attachment execution rule: %w", err)
@@ -395,7 +425,7 @@ func BuildDirectAttachmentExecution(binding Binding, scope Scope, mode limiter.D
 
 		execution.Rules = []DirectAttachmentRule{rule}
 		execution.Readiness = BindingReadinessReady
-		execution.Reason = "concrete matchall baseline rule was derived for the selected direct limiter subject"
+		execution.Reason = "concrete fw baseline rule was derived for the selected direct limiter subject"
 	default:
 		switch binding.Identity.Kind {
 		case IdentityKindInbound:

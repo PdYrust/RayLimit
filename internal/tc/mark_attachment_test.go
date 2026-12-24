@@ -525,3 +525,202 @@ func TestAppendRootQDiscCleanupUsesTCBinaryForMixedPlan(t *testing.T) {
 		t.Fatalf("expected mixed plan root qdisc cleanup to use tc, got %#v", last)
 	}
 }
+
+// nft takes each argv element as a bare token and never quotes it. A rule
+// comment such as "raylimit:mark-attachment:inbound_tag:download:1:b3bf:..."
+// contains colons, which nft reads as map syntax, so an unquoted comment is
+// rejected on nft 1.0.x (Ubuntu 22.04) with:
+//
+//	Error: syntax error, unexpected colon, expecting end of file or newline or semicolon
+//
+// That failed every --inbound and --outbound apply on those hosts. Every
+// comment handed to nft on the command line must be a quoted string.
+func TestNftCommentArgIsQuoted(t *testing.T) {
+	comment := "raylimit:mark-attachment:inbound_tag:download:1:b3bf:000000ff:1a2b3c4d"
+	got := nftCommentArg(comment)
+	if got != "\""+comment+"\"" {
+		t.Fatalf("nftCommentArg = %q, want the comment wrapped in double quotes", got)
+	}
+	if got != strings.Trim(got, "\"") && !strings.HasPrefix(got, "\"") {
+		t.Fatalf("comment must start with a double quote, got %q", got)
+	}
+}
+
+func TestNftCommentArgPassesThroughAnAlreadyQuotedValue(t *testing.T) {
+	got := nftCommentArg("\"already quoted\"")
+	if got != "\"already quoted\"" {
+		t.Fatalf("an already quoted comment must not be quoted twice, got %q", got)
+	}
+	if nftCommentArg("  ") != "" {
+		t.Fatalf("a blank comment stays blank")
+	}
+}
+
+func TestNftCommentArgEscapesEmbeddedQuotes(t *testing.T) {
+	got := nftCommentArg(`say "hi"`)
+	if got != `"say \"hi\""` {
+		t.Fatalf("embedded double quotes must be backslash-escaped for nft, got %q", got)
+	}
+}
+
+// The steps that carry a comment must use the quoted form, for both the
+// marking rule and the restore rule.
+func TestMarkAttachmentStepsQuoteComments(t *testing.T) {
+	plan := buildMarkedPlanForTest(t)
+	comments := 0
+	for _, step := range plan.Steps {
+		args := step.Command.Args
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] != "comment" {
+				continue
+			}
+			comments++
+			if !strings.HasPrefix(args[i+1], "\"") || !strings.HasSuffix(args[i+1], "\"") {
+				t.Fatalf("step %q passes an unquoted comment to nft: %q", step.Name, args[i+1])
+			}
+		}
+	}
+	if comments == 0 {
+		t.Fatalf("expected at least one nft comment in the plan steps: %#v", plan.Steps)
+	}
+}
+
+// buildMarkedPlanForTest returns an apply plan carrying a ready inbound mark
+// attachment, the way the CLI derives it from a concrete TCP listener.
+func buildMarkedPlanForTest(t *testing.T) Plan {
+	t.Helper()
+
+	identity := TrafficIdentity{Kind: IdentityKindInbound, Value: "api-in"}
+	classID := "1:b3bf"
+	mark := deriveMarkAttachmentMark(classID, identity, DirectionDownload)
+	chain := MarkAttachmentChainSpec{Family: "inet", Table: "raylimit", Name: "raylimit_inbound_tag_download", Type: "filter", Hook: "input", Priority: -150}
+	restoreChain := MarkAttachmentChainSpec{Family: "inet", Table: "raylimit", Name: "raylimit_inbound_tag_download_restore", Type: "filter", Hook: "output", Priority: -150}
+	desired := testDesiredStateForPolicy(t, policy.Policy{
+		Name:   "inbound-limit",
+		Target: policy.Target{Kind: policy.TargetKindInbound, Value: "api-in"},
+		Limits: policy.LimitPolicy{Upload: &policy.RateLimit{BytesPerSecond: 2048}},
+	})
+	plan, err := (Planner{}).Plan(limiter.Action{Kind: limiter.ActionApply, Subject: desired.Subject, Desired: &desired}, Scope{Device: "lo", Direction: DirectionUpload})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	// The planner leaves the mark attachment to the CLI, which derives it from
+	// a concrete listener. Attach one by hand, the way the CLI would.
+	binding := plan.Binding
+	binding.Identity = &identity
+	binding.Readiness = BindingReadinessReady
+	plan.Binding = binding
+	plan.AttachmentExecution = DirectAttachmentExecution{
+		Readiness:  BindingReadinessUnavailable,
+		Confidence: BindingConfidenceHigh,
+		Reason:     "inbound subjects attach through the mark path, not a direct rule",
+	}
+	plan.MarkAttachment = &MarkAttachmentExecution{
+		Backend:  MarkAttachmentBackendNFTablesTCFW,
+		Identity: identity,
+		Table:    MarkAttachmentTableSpec{Family: "inet", Name: "raylimit"},
+		Chain:    chain,
+		Rule: MarkAttachmentRuleSpec{
+			Selector:               MarkAttachmentSelector{Expression: []string{"ip", "daddr", "127.0.0.1", "tcp", "dport", "8443"}, Description: "tcp listener 127.0.0.1:8443 for inbound tag \"api-in\""},
+			Comment:                deriveMarkAttachmentComment(identity, DirectionDownload, classID, mark, 0x1a2b3c4d),
+			Mark:                   mark,
+			PropagateConntrackMark: true,
+		},
+		RestoreChain: &restoreChain,
+		RestoreRule: &MarkAttachmentRestoreRuleSpec{
+			Comment: deriveMarkAttachmentRestoreComment(identity, DirectionDownload, classID, mark),
+		},
+		Filter: MarkAttachmentFilterSpec{
+			Parent: plan.Handles.RootHandle, Protocol: "all", Preference: deriveMarkAttachmentPreference(classID, identity, DirectionDownload),
+			Mark: mark, Mask: 0xffffffff, ClassID: plan.Handles.ClassID,
+		},
+		Readiness:  BindingReadinessReady,
+		Confidence: BindingConfidenceHigh,
+	}
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	plan, err = AppendMarkAttachmentApply(plan, Snapshot{Device: "lo"}, NftablesSnapshot{})
+	if err != nil {
+		t.Fatalf("append mark attachment: %v", err)
+	}
+	return plan
+}
+
+// --nft-binary must reach every nft step a plan runs. Every one of them
+// hardcoded "nft", so an operator whose nft lives elsewhere got a dry-run
+// showing the right path and an execution that called the wrong binary.
+func TestMarkAttachmentStepsUseThePlansNftBinary(t *testing.T) {
+	plan := buildMarkedPlanForTest(t)
+	plan.TCBinary = "tc"
+	plan.NftBinary = "/opt/nft/sbin/nft"
+	plan, err := AppendMarkAttachmentApply(plan, Snapshot{Device: "lo"}, NftablesSnapshot{})
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	nftSteps := 0
+	for _, step := range plan.Steps {
+		if step.Command.Path != "nft" && step.Command.Path != "/opt/nft/sbin/nft" {
+			continue
+		}
+		nftSteps++
+		if step.Command.Path != "/opt/nft/sbin/nft" {
+			t.Fatalf("step %q ignores --nft-binary and calls %q", step.Name, step.Command.Path)
+		}
+	}
+	if nftSteps == 0 {
+		t.Fatalf("expected nft steps in the plan, got %#v", plan.Steps)
+	}
+}
+
+// A plan with no nft binary set still names the default, so nothing regresses.
+func TestMarkAttachmentStepsFallBackToDefaultNftBinary(t *testing.T) {
+	plan := buildMarkedPlanForTest(t)
+	plan, err := AppendMarkAttachmentApply(plan, Snapshot{Device: "lo"}, NftablesSnapshot{})
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	// Only the nft-backed steps; the fw filter step is a tc command.
+	for _, step := range plan.Steps {
+		if strings.HasPrefix(step.Name, "ensure-mark-attachment") || step.Name == "upsert-mark-attachment-rule" || step.Name == "upsert-mark-attachment-restore-rule" {
+			if step.Command.Path != defaultNftBinary {
+				t.Fatalf("step %q should use the default nft, got %q", step.Name, step.Command.Path)
+			}
+		}
+	}
+}
+
+// --tc-binary must reach the inspector's read steps too. The inspector
+// hardcoded "tc", so with a custom tc the plan was built against one binary
+// and the state was read with another.
+func TestInspectorReadsWithTheConfiguredTCBinary(t *testing.T) {
+	runner := &scriptedRunner{handler: func(Command) (Result, error) { return Result{Stdout: "[]"}, nil }}
+	_, _, err := (Inspector{Runner: runner, Binary: "/opt/tc/sbin/tc"}).Inspect(context.Background(), InspectRequest{Device: "lo"})
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	if len(runner.commands) == 0 {
+		t.Fatal("expected read steps")
+	}
+	for _, command := range runner.commands {
+		if command.Path != "/opt/tc/sbin/tc" {
+			t.Fatalf("inspector ignored --tc-binary and called %q", command.Path)
+		}
+	}
+}
+
+// The planner carries --nft-binary into the plan so the mark steps can use it.
+func TestPlannerCarriesNftBinaryIntoPlan(t *testing.T) {
+	desired := markedDesiredStateForPolicy(t, policy.Policy{
+		Name:   "inbound-limit",
+		Target: policy.Target{Kind: policy.TargetKindInbound, Value: "api-in"},
+		Limits: policy.LimitPolicy{Upload: &policy.RateLimit{BytesPerSecond: 2048}},
+	})
+	plan, err := (Planner{NftBinary: "/opt/nft/sbin/nft"}).Plan(limiter.Action{Kind: limiter.ActionApply, Subject: desired.Subject, Desired: &desired}, Scope{Device: "lo", Direction: DirectionUpload})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if plan.NftBinary != "/opt/nft/sbin/nft" {
+		t.Fatalf("plan.NftBinary = %q, want it carried from the planner", plan.NftBinary)
+	}
+}

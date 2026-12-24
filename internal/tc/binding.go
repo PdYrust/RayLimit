@@ -72,6 +72,9 @@ type TrafficIdentity struct {
 	Kind          IdentityKind             `json:"kind"`
 	Value         string                   `json:"value"`
 	IPAggregation policy.IPAggregationMode `json:"ip_aggregation,omitempty"`
+	// SocketMark is the runtime's inbound sockopt.mark, used by the fw
+	// classifier to scope an all-client-ip identity to one runtime.
+	SocketMark uint32 `json:"socket_mark,omitempty"`
 }
 
 func (i TrafficIdentity) NormalizedIPAggregation() policy.IPAggregationMode {
@@ -186,6 +189,7 @@ func BindSubject(subject limiter.Subject) (Binding, error) {
 			binding.Identity = &TrafficIdentity{
 				Kind:          IdentityKindAllClientIP,
 				IPAggregation: subject.NormalizedIPAggregation(),
+				SocketMark:    subject.Binding.Runtime.SocketMark,
 			}
 			if isAllIPPerIPSubject(subject) {
 				binding.Readiness = BindingReadinessPartial

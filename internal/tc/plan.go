@@ -124,11 +124,14 @@ func (h Handles) Validate() error {
 
 // Plan captures the backend commands required to satisfy a limiter action on a scope.
 type Plan struct {
-	Action              limiter.Action            `json:"action"`
-	Scope               Scope                     `json:"scope"`
-	Binding             Binding                   `json:"binding"`
-	Handles             Handles                   `json:"handles"`
-	TCBinary            string                    `json:"tc_binary,omitempty"`
+	Action   limiter.Action `json:"action"`
+	Scope    Scope          `json:"scope"`
+	Binding  Binding        `json:"binding"`
+	Handles  Handles        `json:"handles"`
+	TCBinary string         `json:"tc_binary,omitempty"`
+	// NftBinary is the nft executable mark-attachment steps run. Empty means
+	// defaultNftBinary.
+	NftBinary           string                    `json:"nft_binary,omitempty"`
 	AttachmentExecution DirectAttachmentExecution `json:"attachment_execution"`
 	MarkAttachment      *MarkAttachmentExecution  `json:"mark_attachment,omitempty"`
 	Steps               []Step                    `json:"steps,omitempty"`
@@ -204,6 +207,13 @@ func (p Plan) Validate() error {
 // Planner turns limiter actions into backend command plans without executing them.
 type Planner struct {
 	Binary string
+	// NftBinary overrides the nft binary used by mark-attachment steps.
+	// Empty means defaultNftBinary.
+	NftBinary string
+	// LegacyKeys derives class ids the way older builds did, from the process
+	// id. It is only for finding and removing state an older build applied;
+	// every plan that installs state must leave it off.
+	LegacyKeys bool
 }
 
 // Plan builds a backend plan for the given limiter action and interface scope.
@@ -226,9 +236,10 @@ func (p Planner) Plan(action limiter.Action, scope Scope) (Plan, error) {
 		Binding: binding,
 		Handles: Handles{
 			RootHandle: scope.rootHandle(),
-			ClassID:    deriveClassID(action.Subject, scope.Direction, scope.rootHandle()),
+			ClassID:    p.classID(action.Subject, scope.Direction, scope.rootHandle()),
 		},
-		TCBinary: p.binary(),
+		TCBinary:  p.binary(),
+		NftBinary: p.nftBinary(),
 	}
 
 	if err := plan.Handles.Validate(); err != nil {
@@ -403,6 +414,22 @@ func (p Planner) binary() string {
 	return strings.TrimSpace(p.Binary)
 }
 
+func (p Planner) nftBinary() string {
+	if strings.TrimSpace(p.NftBinary) == "" {
+		return defaultNftBinary
+	}
+
+	return strings.TrimSpace(p.NftBinary)
+}
+
+func (p Plan) nftBinary() string {
+	if strings.TrimSpace(p.NftBinary) == "" {
+		return defaultNftBinary
+	}
+
+	return strings.TrimSpace(p.NftBinary)
+}
+
 func tcCommandPath(plan Plan) string {
 	if binary := strings.TrimSpace(plan.TCBinary); binary != "" {
 		return binary
@@ -571,6 +598,15 @@ func deriveClassID(subject limiter.Subject, direction Direction, rootHandle stri
 	return deriveDeterministicClassID(subjectKey(subject, direction), rootHandle)
 }
 
+// classID is the class id this planner assigns to the subject: the restart-
+// stable one, or the legacy one when the planner was asked for legacy keys.
+func (p Planner) classID(subject limiter.Subject, direction Direction, rootHandle string) string {
+	if p.LegacyKeys {
+		return LegacyClassID(subject, direction, rootHandle)
+	}
+	return deriveClassID(subject, direction, rootHandle)
+}
+
 func deriveDeterministicClassID(key string, rootHandle string) string {
 	major := strings.TrimSuffix(rootHandle, ":")
 	hash := fnv.New32a()
@@ -581,6 +617,20 @@ func deriveDeterministicClassID(key string, rootHandle string) string {
 }
 
 func subjectKey(subject limiter.Subject, direction Direction) string {
+	return subjectKeyWith(subject, direction, subject.Binding.Runtime.StableKey())
+}
+
+// LegacyClassID returns the class id an older RayLimit build would have used
+// for this subject. Older builds keyed the hash on the process id, so a limit
+// applied before an upgrade (or before a runtime restart) lives under it.
+// It is only for finding and removing such stale state.
+func LegacyClassID(subject limiter.Subject, direction Direction, rootHandle string) string {
+	return deriveDeterministicClassID(subjectKeyWith(subject, direction, subject.Binding.Runtime.LegacyStableKey()), rootHandle)
+}
+
+// subjectKeyWith is subjectKey with the runtime key supplied by the caller,
+// which lets a caller derive the class id a given build would have used.
+func subjectKeyWith(subject limiter.Subject, direction Direction, runtimeKey string) string {
 	value := strings.TrimSpace(subject.Value)
 	parts := []string{
 		string(direction),
@@ -603,11 +653,15 @@ func subjectKey(subject limiter.Subject, direction Direction) string {
 		string(subject.Binding.Runtime.Source),
 		strings.TrimSpace(subject.Binding.Runtime.Provider),
 		strings.TrimSpace(subject.Binding.Runtime.Name),
-		fmt.Sprintf("%d", subject.Binding.Runtime.HostPID),
-		strings.TrimSpace(subject.Binding.Runtime.ContainerID),
+		runtimeKey,
 	)
 
 	return strings.Join(parts, "|")
+}
+
+// fwHandleArg is the tc handle token for a full 32-bit fw mark match.
+func fwHandleArg(mark uint32) string {
+	return fmt.Sprintf("0x%x/0xffffffff", mark)
 }
 
 func validateHandleMajor(handle string) error {
@@ -685,16 +739,23 @@ func (p Planner) directAttachmentApplySteps(plan Plan) []Step {
 	steps := make([]Step, 0, len(plan.AttachmentExecution.Rules))
 	for index, rule := range plan.AttachmentExecution.Rules {
 		switch rule.Classifier {
-		case DirectAttachmentClassifierMatchAll:
+		case DirectAttachmentClassifierFw:
 			steps = append(steps, p.step(
 				fmt.Sprintf("%s%d", stepUpsertDirectAttachPrefix, index+1),
 				"filter", "replace",
 				"dev", plan.Scope.Device,
 				"parent", plan.Handles.RootHandle,
+				"protocol", "all",
 				"pref", fmt.Sprintf("%d", rule.Preference),
-				"matchall",
+				"handle", fwHandleArg(rule.Mark),
+				"fw",
 				"classid", rule.ClassID,
 			))
+		case DirectAttachmentClassifierMatchAll:
+			// Never installed: a matchall baseline shaped the whole device.
+			// A rule still carrying this classifier is legacy state on its
+			// way out and only ever produces delete steps.
+			continue
 		case DirectAttachmentClassifierU32:
 			protocol := rule.protocolToken()
 			matchFamily := rule.matchFamilyToken()
@@ -725,6 +786,17 @@ func (p Planner) directAttachmentRemoveSteps(scope Scope, rootHandle string, exe
 	for index, rule := range execution.Rules {
 		name := fmt.Sprintf("delete-direct-attachment-%d", startIndex+index)
 		switch rule.Classifier {
+		case DirectAttachmentClassifierFw:
+			steps = append(steps, p.step(
+				name,
+				"filter", "del",
+				"dev", scope.Device,
+				"parent", rootHandle,
+				"protocol", "all",
+				"pref", fmt.Sprintf("%d", rule.Preference),
+				"handle", fwHandleArg(rule.Mark),
+				"fw",
+			))
 		case DirectAttachmentClassifierMatchAll:
 			steps = append(steps, p.step(
 				name,

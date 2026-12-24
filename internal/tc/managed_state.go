@@ -334,8 +334,7 @@ func managedRuntimeOwnerKey(runtime discovery.SessionRuntime) string {
 		string(runtime.Source),
 		strings.TrimSpace(runtime.Provider),
 		strings.TrimSpace(runtime.Name),
-		fmt.Sprintf("%d", runtime.HostPID),
-		strings.TrimSpace(runtime.ContainerID),
+		runtime.StableKey(),
 	}, "|")
 }
 

@@ -501,6 +501,24 @@ func deriveMarkAttachmentPreference(classID string, identity TrafficIdentity, di
 	return 100 + (fnv32a(key) % 32000)
 }
 
+// nftCommentArg quotes a rule comment for nft's command line. nft takes each
+// argv element as a bare token and does not quote it: a comment such as
+// "raylimit:mark-attachment:inbound_tag:..." contains colons, which nft reads
+// as map syntax, so an unquoted comment is a syntax error on nft 1.0.x
+// (Ubuntu 22.04) and every inbound and outbound limit fails on apply. A value
+// that is already quoted is passed through unchanged.
+func nftCommentArg(comment string) string {
+	comment = strings.TrimSpace(comment)
+	if comment == "" {
+		return comment
+	}
+	if strings.HasPrefix(comment, "\"") && strings.HasSuffix(comment, "\"") {
+		return comment
+	}
+	// nft string literals escape a double quote with a backslash.
+	return "\"" + strings.ReplaceAll(comment, "\"", "\\\"") + "\""
+}
+
 func deriveMarkAttachmentComment(identity TrafficIdentity, direction Direction, classID string, mark uint32, selectorFingerprint uint32) string {
 	return fmt.Sprintf(
 		"raylimit:mark-attachment:%s:%s:%s:%08x:%08x",
@@ -629,7 +647,7 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 		steps = append(steps, Step{
 			Name: "ensure-mark-attachment-table",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{"add", "table", next.MarkAttachment.Table.Family, next.MarkAttachment.Table.Name},
 			},
 		})
@@ -638,7 +656,7 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 		steps = append(steps, Step{
 			Name: "ensure-mark-attachment-chain",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{"add", "chain", next.MarkAttachment.Chain.Family, next.MarkAttachment.Chain.Table, next.MarkAttachment.Chain.Name, next.MarkAttachment.Chain.definitionArg()},
 			},
 		})
@@ -647,7 +665,7 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 		steps = append(steps, Step{
 			Name: "ensure-mark-attachment-restore-chain",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{"add", "chain", next.MarkAttachment.RestoreChain.Family, next.MarkAttachment.RestoreChain.Table, next.MarkAttachment.RestoreChain.Name, next.MarkAttachment.RestoreChain.definitionArg()},
 			},
 		})
@@ -667,11 +685,11 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 		if next.MarkAttachment.Rule.PropagateConntrackMark {
 			args = append(args, "ct", "mark", "set", fmt.Sprintf("0x%x", next.MarkAttachment.Rule.Mark))
 		}
-		args = append(args, "comment", next.MarkAttachment.Rule.Comment)
+		args = append(args, "comment", nftCommentArg(next.MarkAttachment.Rule.Comment))
 		steps = append(steps, Step{
 			Name: "upsert-mark-attachment-rule",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: args,
 			},
 		})
@@ -680,7 +698,7 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 		steps = append(steps, Step{
 			Name: "upsert-mark-attachment-restore-rule",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{
 					"add", "rule",
 					next.MarkAttachment.RestoreChain.Family,
@@ -689,7 +707,7 @@ func AppendMarkAttachmentApply(plan Plan, tcSnapshot Snapshot, nftSnapshot Nftab
 					"ct", "mark", fmt.Sprintf("0x%x", next.MarkAttachment.Rule.Mark),
 					"counter",
 					"meta", "mark", "set", "ct", "mark",
-					"comment", next.MarkAttachment.RestoreRule.Comment,
+					"comment", nftCommentArg(next.MarkAttachment.RestoreRule.Comment),
 				},
 			},
 		})
@@ -777,7 +795,7 @@ func AppendMarkAttachmentRemove(plan Plan, tcSnapshot Snapshot, nftSnapshot Nfta
 		cleanupSteps = append(cleanupSteps, Step{
 			Name: fmt.Sprintf("delete-mark-attachment-rule-%d", len(cleanupSteps)+1),
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{
 					"delete", "rule",
 					rule.Family,
@@ -793,7 +811,7 @@ func AppendMarkAttachmentRemove(plan Plan, tcSnapshot Snapshot, nftSnapshot Nfta
 		cleanupSteps = append(cleanupSteps, Step{
 			Name: fmt.Sprintf("delete-mark-attachment-restore-rule-%d", len(cleanupSteps)+1),
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{
 					"delete", "rule",
 					rule.Family,
@@ -808,7 +826,7 @@ func AppendMarkAttachmentRemove(plan Plan, tcSnapshot Snapshot, nftSnapshot Nfta
 		cleanupSteps = append(cleanupSteps, Step{
 			Name: "delete-mark-attachment-chain",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{
 					"delete", "chain",
 					next.MarkAttachment.Chain.Family,
@@ -824,7 +842,7 @@ func AppendMarkAttachmentRemove(plan Plan, tcSnapshot Snapshot, nftSnapshot Nfta
 		cleanupSteps = append(cleanupSteps, Step{
 			Name: "delete-mark-attachment-restore-chain",
 			Command: Command{
-				Path: defaultNftBinary,
+				Path: next.nftBinary(),
 				Args: []string{
 					"delete", "chain",
 					next.MarkAttachment.RestoreChain.Family,

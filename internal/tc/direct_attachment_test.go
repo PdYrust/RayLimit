@@ -203,7 +203,7 @@ func TestBuildDirectAttachmentExecutionForIPBaselineAll(t *testing.T) {
 		Kind: policy.TargetKindIP,
 		All:  true,
 		Binding: limiter.RuntimeBinding{
-			Runtime: bindingTestSession().Runtime,
+			Runtime: markedBindingTestSession().Runtime,
 		},
 	}
 	binding, err := BindSubject(subject)
@@ -222,8 +222,11 @@ func TestBuildDirectAttachmentExecutionForIPBaselineAll(t *testing.T) {
 	if execution.Readiness != BindingReadinessReady || len(execution.Rules) != 1 {
 		t.Fatalf("expected ready baseline direct attachment execution, got %#v", execution)
 	}
-	if execution.Rules[0].Classifier != DirectAttachmentClassifierMatchAll || execution.Rules[0].Identity.Kind != IdentityKindAllClientIP {
-		t.Fatalf("expected matchall baseline rule, got %#v", execution.Rules[0])
+	if execution.Rules[0].Classifier != DirectAttachmentClassifierFw || execution.Rules[0].Identity.Kind != IdentityKindAllClientIP {
+		t.Fatalf("expected fw baseline rule (matchall would shape the whole device), got %#v", execution.Rules[0])
+	}
+	if execution.Rules[0].Mark != 255 {
+		t.Fatalf("expected the fw rule to carry the runtime's socket mark, got %#v", execution.Rules[0])
 	}
 	if execution.Rules[0].Identity.NormalizedIPAggregation() != policy.IPAggregationModeShared {
 		t.Fatalf("expected baseline direct attachment rule to keep shared aggregation, got %#v", execution.Rules[0])
@@ -488,5 +491,36 @@ func TestSnapshotEligibleForRootQDiscCleanupAfterDirectAttachmentRemovalWithoutC
 
 	if !snapshot.EligibleForRootQDiscCleanupAfterDirectAttachmentRemoval(plan.Handles.RootHandle, plan.Handles.ClassID, plan.AttachmentExecution) {
 		t.Fatalf("expected attachment-only snapshot to be eligible for root qdisc cleanup after direct attachment removal, got %#v", snapshot)
+	}
+}
+
+// Without a socket mark there is no filter that matches only this runtime.
+// The old build fell back to matchall and throttled the whole device; the
+// baseline must refuse instead and say what the operator has to add.
+func TestBuildDirectAttachmentExecutionForIPBaselineRefusesWithoutMark(t *testing.T) {
+	subject := limiter.Subject{
+		Kind: policy.TargetKindIP,
+		All:  true,
+		Binding: limiter.RuntimeBinding{
+			Runtime: bindingTestSession().Runtime, // no SocketMark
+		},
+	}
+	binding, err := BindSubject(subject)
+	if err != nil {
+		t.Fatalf("expected ip baseline binding to succeed, got %v", err)
+	}
+
+	execution, err := BuildDirectAttachmentExecution(binding, Scope{
+		Device:    "eth0",
+		Direction: DirectionUpload,
+	}, limiter.DesiredModeLimit, "1:2a")
+	if err != nil {
+		t.Fatalf("expected construction to succeed without a mark, got %v", err)
+	}
+	if execution.Readiness == BindingReadinessReady || len(execution.Rules) != 0 {
+		t.Fatalf("expected an unavailable baseline with no rules, got %#v", execution)
+	}
+	if !strings.Contains(execution.Reason, "sockopt.mark") {
+		t.Fatalf("expected the reason to name the missing sockopt.mark, got %q", execution.Reason)
 	}
 }

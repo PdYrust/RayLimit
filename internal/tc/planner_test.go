@@ -87,6 +87,24 @@ func testDesiredStateForPolicy(t *testing.T, policyDef policy.Policy) limiter.De
 	return desired
 }
 
+// markedDesiredStateForPolicy is testDesiredStateForPolicy for a runtime
+// that shares a socket mark, so a shared `--ip all` baseline is concrete.
+func markedDesiredStateForPolicy(t *testing.T, policyDef policy.Policy) limiter.DesiredState {
+	t.Helper()
+
+	session := testSession()
+	session.Runtime.SocketMark = 255
+	evaluation, err := (policy.Evaluator{}).Evaluate([]policy.Policy{policyDef}, session)
+	if err != nil {
+		t.Fatalf("expected policy evaluation to succeed, got %v", err)
+	}
+	desired, err := limiter.DesiredStateFromEvaluation(session, evaluation)
+	if err != nil {
+		t.Fatalf("expected desired state construction to succeed, got %v", err)
+	}
+	return desired
+}
+
 func TestPlannerPlanApplyBuildsDeterministicCommands(t *testing.T) {
 	desired := testDesiredState(t, policy.TargetKindOutbound, 2048, 0)
 	action := limiter.Action{
@@ -159,8 +177,8 @@ func TestPlannerPlanApplyBuildsDirectIPAttachmentCommands(t *testing.T) {
 	}
 }
 
-func TestPlannerPlanApplyBuildsIPBaselineAllMatchAllCommands(t *testing.T) {
-	desired := testDesiredStateForPolicy(t, policy.Policy{
+func TestPlannerPlanApplyBuildsIPBaselineAllFwCommands(t *testing.T) {
+	desired := markedDesiredStateForPolicy(t, policy.Policy{
 		Name: "ip-all-limit",
 		Target: policy.Target{
 			Kind: policy.TargetKindIP,
@@ -193,14 +211,19 @@ func TestPlannerPlanApplyBuildsIPBaselineAllMatchAllCommands(t *testing.T) {
 	if plan.AttachmentExecution.Readiness != BindingReadinessReady || len(plan.AttachmentExecution.Rules) != 1 {
 		t.Fatalf("expected one ready baseline attachment rule, got %#v", plan.AttachmentExecution)
 	}
-	if plan.AttachmentExecution.Rules[0].Classifier != DirectAttachmentClassifierMatchAll {
-		t.Fatalf("expected matchall baseline rule, got %#v", plan.AttachmentExecution.Rules[0])
+	if plan.AttachmentExecution.Rules[0].Classifier != DirectAttachmentClassifierFw {
+		t.Fatalf("expected fw baseline rule (matchall would shape the whole device), got %#v", plan.AttachmentExecution.Rules[0])
 	}
 	if len(plan.Steps) != 3 {
 		t.Fatalf("expected qdisc, class, and baseline filter steps, got %#v", plan.Steps)
 	}
-	if got := strings.Join(plan.Steps[2].Command.Args, " "); !strings.Contains(got, "matchall") || !strings.Contains(got, "classid "+plan.Handles.ClassID) {
-		t.Fatalf("expected baseline matchall classify command, got %q", got)
+	// The filter must key on the runtime's socket mark and nothing broader.
+	got := strings.Join(plan.Steps[2].Command.Args, " ")
+	if strings.Contains(got, "matchall") {
+		t.Fatalf("a matchall baseline shapes the whole device, got %q", got)
+	}
+	if !strings.Contains(got, "handle 0xff/0xffffffff fw") || !strings.Contains(got, "classid "+plan.Handles.ClassID) {
+		t.Fatalf("expected baseline fw classify command keyed on mark 255, got %q", got)
 	}
 }
 
@@ -881,5 +904,82 @@ func TestPlannerPlanReconcileReturnsNoOpForMatchingUnlimitedState(t *testing.T) 
 
 	if !plan.NoOp || len(plan.Steps) != 0 {
 		t.Fatalf("expected matching unlimited state to reconcile as a no-op, got %#v", plan)
+	}
+}
+
+// legacySubjectKey is the shaping key function exactly as it was before
+// restart-stable keys, copied from the previous build. It is the oracle for
+// LegacyClassID: a limit applied by that build must be found by this one.
+func legacySubjectKey(subject limiter.Subject, direction Direction) string {
+	value := strings.TrimSpace(subject.Value)
+	parts := []string{string(direction), string(subject.Kind)}
+	if subject.Kind == policy.TargetKindIP && subject.All {
+		parts = append(parts, "all")
+	} else {
+		parts = append(parts, strings.ToLower(value))
+	}
+	parts = append(parts,
+		string(subject.Binding.Runtime.Source),
+		strings.TrimSpace(subject.Binding.Runtime.Provider),
+		strings.TrimSpace(subject.Binding.Runtime.Name),
+		fmt.Sprintf("%d", subject.Binding.Runtime.HostPID),
+		strings.TrimSpace(subject.Binding.Runtime.ContainerID),
+	)
+	return strings.Join(parts, "|")
+}
+
+func TestLegacyClassIDMatchesTheKeyOlderBuildsUsed(t *testing.T) {
+	cases := []limiter.Subject{
+		{
+			Kind:  policy.TargetKindIP,
+			Value: "203.0.113.10",
+			Binding: limiter.RuntimeBinding{Runtime: discovery.SessionRuntime{
+				Source: discovery.DiscoverySourceHostProcess, Provider: "host", Name: "edge-a", HostPID: 1001, Instance: "/usr/local/bin/xray",
+			}},
+		},
+		{
+			Kind: policy.TargetKindIP,
+			All:  true,
+			Binding: limiter.RuntimeBinding{Runtime: discovery.SessionRuntime{
+				Source: discovery.DiscoverySourceDockerContainer, Provider: "docker", Name: "raylimit-xray-test", ContainerID: "c3e116f30e9b", Instance: "c3e116f30e9b",
+			}},
+		},
+	}
+	for _, subject := range cases {
+		for _, direction := range []Direction{DirectionUpload, DirectionDownload} {
+			want := deriveDeterministicClassID(legacySubjectKey(subject, direction), "1:")
+			if got := LegacyClassID(subject, direction, "1:"); got != want {
+				t.Fatalf("LegacyClassID(%s %s) = %s, older builds used %s", direction, subject.Value, got, want)
+			}
+		}
+	}
+}
+
+// The current key must not depend on the PID, and must differ from the legacy
+// one; otherwise a restart would orphan state again, or stale state would
+// collide with new state.
+func TestClassIDIgnoresPIDButLegacyClassIDTracksIt(t *testing.T) {
+	subject := limiter.Subject{
+		Kind:  policy.TargetKindIP,
+		Value: "203.0.113.10",
+		Binding: limiter.RuntimeBinding{Runtime: discovery.SessionRuntime{
+			Source: discovery.DiscoverySourceHostProcess, Provider: "host", Name: "xray", HostPID: 1001, Instance: "/usr/local/bin/xray",
+		}},
+	}
+	beforeRestart := deriveClassID(subject, DirectionDownload, "1:")
+	restarted := subject
+	restarted.Binding.Runtime.HostPID = 4242
+	afterRestart := deriveClassID(restarted, DirectionDownload, "1:")
+	if beforeRestart != afterRestart {
+		t.Fatalf("class id changed across a restart: %s -> %s", beforeRestart, afterRestart)
+	}
+
+	legacyA := LegacyClassID(subject, DirectionDownload, "1:")
+	legacyB := LegacyClassID(restarted, DirectionDownload, "1:")
+	if legacyA == legacyB {
+		t.Fatal("legacy key is supposed to follow the pid; it did not")
+	}
+	if legacyA == beforeRestart {
+		t.Fatal("legacy and current keys collided; one of them is wrong")
 	}
 }

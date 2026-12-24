@@ -81,7 +81,7 @@ func TestDesiredManagedStateForIPPlanUsesConcreteOwnedObjects(t *testing.T) {
 }
 
 func TestDesiredManagedStateForIPBaselinePlanUsesAllOwnerKey(t *testing.T) {
-	desired := testDesiredStateForPolicy(t, policy.Policy{
+	desired := markedDesiredStateForPolicy(t, policy.Policy{
 		Name: "ip-all-limit",
 		Target: policy.Target{
 			Kind: policy.TargetKindIP,

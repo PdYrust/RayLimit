@@ -538,6 +538,9 @@ func (s Snapshot) EligibleForRootQDiscCleanupAfterMarkAttachmentRemoval(rootHand
 // Inspector reads tc state from the local host without mutating it.
 type Inspector struct {
 	Runner Runner
+	// Binary overrides the tc executable used for read steps. Empty uses
+	// defaultBinary.
+	Binary string
 }
 
 // Inspect executes read-only tc commands and parses their output into a snapshot.
@@ -546,8 +549,29 @@ func (i Inspector) Inspect(ctx context.Context, req InspectRequest) (Snapshot, [
 		return Snapshot{}, nil, err
 	}
 
-	steps := buildInspectSteps(defaultBinary, strings.TrimSpace(req.Device))
-	runner := i.runner()
+	binary := strings.TrimSpace(i.Binary)
+	if binary == "" {
+		binary = defaultBinary
+	}
+	results, err := readDeviceState(ctx, i.runner(), binary, strings.TrimSpace(req.Device))
+	if err != nil {
+		return Snapshot{Device: strings.TrimSpace(req.Device), ReadError: err}, results, err
+	}
+
+	snapshot, err := ParseSnapshot(req.Device, results)
+	if err != nil {
+		return Snapshot{Device: strings.TrimSpace(req.Device), ReadError: err}, results, err
+	}
+
+	return snapshot, results, nil
+}
+
+// readDeviceState runs the tc read steps for a device with the given binary,
+// retrying any step whose -j output is not valid JSON in plain text. Both the
+// inspector and the executor's re-inspection go through it, so a host whose tc
+// prints malformed JSON (iproute2 5.15) is read the same way everywhere.
+func readDeviceState(ctx context.Context, runner Runner, binary string, device string) ([]Result, error) {
+	steps := buildInspectSteps(binary, device)
 	results := make([]Result, 0, len(steps))
 	for _, step := range steps {
 		result, err := runner.Run(ctx, step.Command)
@@ -557,17 +581,48 @@ func (i Inspector) Inspect(ctx context.Context, req InspectRequest) (Snapshot, [
 				result.Error = err.Error()
 			}
 			results = append(results, result)
-			return Snapshot{Device: strings.TrimSpace(req.Device), ReadError: err}, results, err
+			return results, err
+		}
+		if result, err = retryWithoutJSON(ctx, runner, step, result); err != nil {
+			results = append(results, result)
+			return results, err
 		}
 		results = append(results, result)
 	}
+	return results, nil
+}
 
-	snapshot, err := ParseSnapshot(req.Device, results)
-	if err != nil {
-		return Snapshot{Device: strings.TrimSpace(req.Device), ReadError: err}, results, err
+// retryWithoutJSON re-reads a step in plain text when its -j output looked
+// like JSON but does not parse. iproute2 5.15, the iproute2 of Ubuntu 22.04,
+// prints u32 filter options with unquoted keys and values, so the output starts
+// with '[' yet is not valid JSON. Without this retry every remove and re-apply
+// on such systems failed with a parse error, although the plain-text form of
+// the same state parses fine. Output that parses, and output that was never
+// JSON to begin with, is returned untouched.
+func retryWithoutJSON(ctx context.Context, runner Runner, step Step, result Result) (Result, error) {
+	if !tcOutputIsJSON(result.Stdout) {
+		return result, nil
+	}
+	var probe any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(result.Stdout)), &probe); err == nil {
+		return result, nil
 	}
 
-	return snapshot, results, nil
+	plain := Command{Path: step.Command.Path, Args: make([]string, 0, len(step.Command.Args))}
+	for _, arg := range step.Command.Args {
+		if arg != "-j" {
+			plain.Args = append(plain.Args, arg)
+		}
+	}
+	retried, err := runner.Run(ctx, plain)
+	retried.Step = step.Name
+	if err != nil {
+		if retried.Error == "" {
+			retried.Error = err.Error()
+		}
+		return Result{Step: step.Name}, err
+	}
+	return retried, nil
 }
 
 func (i Inspector) runner() Runner {
@@ -636,7 +691,7 @@ func parseQDiscStates(stdout string) ([]QDiscState, error) {
 		states = append(states, QDiscState{
 			Kind:   stringField(entry, "kind"),
 			Handle: stringField(entry, "handle"),
-			Parent: firstStringField(entry, "parent", "root"),
+			Parent: qdiscParentFromEntry(entry),
 		})
 	}
 
@@ -718,6 +773,19 @@ func stringField(entry map[string]any, key string) string {
 	}
 
 	return strings.TrimSpace(stringValue)
+}
+
+// qdiscParentFromEntry reads a qdisc's parent from tc -j output. The root
+// qdisc is marked with the boolean "root": true, not with a parent string;
+// a non-root qdisc carries "parent": "1:". Before this, the boolean was read
+// as a string, never matched, and the root qdisc was never recognised as
+// such, which is why a second limit on the same device could not see the
+// root it had to share.
+func qdiscParentFromEntry(entry map[string]any) string {
+	if root, ok := entry["root"].(bool); ok && root {
+		return "root"
+	}
+	return firstStringField(entry, "parent")
 }
 
 func firstStringField(entry map[string]any, keys ...string) string {
