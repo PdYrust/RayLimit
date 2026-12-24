@@ -2,10 +2,17 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PdYrust/RayLimit/internal/buildinfo"
+	"github.com/PdYrust/RayLimit/internal/discovery"
 )
 
 func TestRunWithoutArgumentsShowsRootHelp(t *testing.T) {
@@ -350,7 +357,11 @@ func TestRunLimitAllowsPerIPAggregationWithRemoveValidation(t *testing.T) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	exitCode := Run([]string{"limit", "--pid", "4242", "--ip", "all", "--ip-aggregation", "per_ip", "--device", "eth0", "--direction", "upload", "--remove"}, &stdout, &stderr)
+	// This test is about argument validation. A stub discovery service keeps
+	// it off the host's process table and container runtime, which the
+	// package-level Run would consult.
+	app := NewApp(&stubDiscoveryService{})
+	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "all", "--ip-aggregation", "per_ip", "--device", "eth0", "--direction", "upload", "--remove"}, &stdout, &stderr)
 
 	if exitCode == 2 {
 		t.Fatalf("expected per_ip remove to pass validation, got exit code %d with stderr %q", exitCode, stderr.String())
@@ -408,5 +419,95 @@ func TestRunLimitRejectsAllowMissingTCStateWithoutExecute(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "--allow-missing-tc-state requires --execute") {
 		t.Fatalf("expected allow-missing-tc-state validation error, got %q", stderr.String())
+	}
+}
+
+// TestForkHelperProcess is not a test. It is re-executed as a long-lived
+// process under a non-xray name by TestRunDiscoverHonorsXrayBinaryOverride.
+func TestForkHelperProcess(t *testing.T) {
+	if os.Getenv("RAYLIMIT_FORK_HELPER") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
+}
+
+// --xray-binary must change what `discover` finds. It was accepted and
+// ignored: a fork whose binary has a non-xray name was never discovered, even
+// though the docs show `raylimit discover --xray-binary /path/to/fork` and the
+// Docker provider's own hint tells the operator to override detection with it.
+// This runs a real, live process with a non-xray name and discovers it by path.
+func TestRunDiscoverHonorsXrayBinaryOverride(t *testing.T) {
+	dir := t.TempDir()
+	fork := filepath.Join(dir, "stealth-fork-amd64")
+	body, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Skipf("cannot read the test binary to make a fork copy: %v", err)
+	}
+	if err := os.WriteFile(fork, body, 0o755); err != nil {
+		t.Fatalf("write fork copy: %v", err)
+	}
+	child := exec.Command(fork, "-test.run=^TestForkHelperProcess$")
+	child.Env = append(os.Environ(), "RAYLIMIT_FORK_HELPER=1")
+	if err := child.Start(); err != nil {
+		t.Skipf("cannot start the fork copy: %v", err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	want := strconv.Itoa(child.Process.Pid)
+
+	// discovery must be able to read this process's executable; on a host
+	// that hides /proc/<pid>/exe the test cannot exercise the override.
+	if exe, err := os.Readlink(filepath.Join("/proc", want, "exe")); err != nil || filepath.Clean(exe) != filepath.Clean(fork) {
+		t.Skipf("/proc/%s/exe is not readable as the fork (%q, %v); the override cannot be exercised here", want, exe, err)
+	}
+
+	discover := func(override string) (found bool, reasons string) {
+		var stdout, stderr bytes.Buffer
+		// Only the host provider: this test is about /proc discovery, and a
+		// container runtime is neither needed nor available everywhere.
+		app := newAppWithOverrides(cliOverrides{xrayBinary: override})
+		app.discovery = discovery.NewService(discovery.NewHostProviderWithBinaryOverride(override))
+		if code := app.Run([]string{"discover", "--format", "json"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("discover --xray-binary %q exited %d: %s", override, code, stderr.String())
+		}
+		var result struct {
+			Targets []struct {
+				HostProcess struct {
+					PID int `json:"pid"`
+				} `json:"host_process"`
+				Evidence *struct {
+					Reasons []string `json:"reasons"`
+				} `json:"evidence"`
+			} `json:"targets"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		for _, target := range result.Targets {
+			if strconv.Itoa(target.HostProcess.PID) == want {
+				if target.Evidence != nil {
+					reasons = strings.Join(target.Evidence.Reasons, "; ")
+				}
+				return true, reasons
+			}
+		}
+		return false, ""
+	}
+
+	// Without the override the fork is invisible: its name is not xray family.
+	if found, _ := discover(""); found {
+		t.Fatalf("a non-xray-named binary must not be discovered without --xray-binary")
+	}
+	// By full path it is found, and the reason names the override.
+	found, reasons := discover(fork)
+	if !found {
+		t.Fatalf("discover --xray-binary %s did not report the fork (pid %s)", fork, want)
+	}
+	if !strings.Contains(reasons, "--xray-binary") {
+		t.Fatalf("the detection reason must name the override, got %q", reasons)
+	}
+	// By bare name too, as the help text promises "path/name".
+	if found, _ := discover("stealth-fork-amd64"); !found {
+		t.Fatalf("discover --xray-binary stealth-fork-amd64 did not report the fork (pid %s)", want)
 	}
 }

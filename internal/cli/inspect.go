@@ -203,7 +203,7 @@ func (a App) runInspect(ctx context.Context, args []string, streams commandIO, c
 	}
 
 	if len(selectedTargets) > 0 {
-		enrichedTargets, err := discovery.NewAPICapabilityDetectorWithContainerCLI(a.overrides.containerCLI).EnrichTargets(ctx, selectedTargets)
+		enrichedTargets, err := a.apiDetectorFor().EnrichTargets(ctx, selectedTargets)
 		if err != nil {
 			streams.diag.Errorf(logPhaseDiscovery, "inspection failed during API capability detection: %s", err)
 			return exitCodeFailure

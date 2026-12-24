@@ -16,6 +16,10 @@ type limitTargetSelection struct {
 	Outbound string
 
 	IPAggregation policy.IPAggregationMode
+	// PerIP is set by --per-ip with --inbound: limit every user of that
+	// inbound separately, each at the requested rate. It is the inbound form
+	// of --ip-aggregation per_ip.
+	PerIP bool
 }
 
 func (s limitTargetSelection) Validate() error {
@@ -35,6 +39,10 @@ func (s limitTargetSelection) Validate() error {
 		if kind != policy.TargetKindIP || !strings.EqualFold(value, "all") {
 			return errors.New("--ip-aggregation is only valid with --ip all")
 		}
+	}
+
+	if s.PerIP && kind != policy.TargetKindInbound {
+		return errors.New("--per-ip is only valid with --inbound")
 	}
 
 	switch kind {

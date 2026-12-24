@@ -268,6 +268,8 @@ func TestRunInspectShowsJSONOutput(t *testing.T) {
 		},
 	}
 	app := NewApp(service)
+	// Config is read from disk, but no container runtime is consulted.
+	app.apiDetector = dockerlessAPIDetector()
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -351,6 +353,8 @@ func TestRunInspectShowsDockerConfigHintsInTextOutput(t *testing.T) {
 		},
 	}
 	app := NewApp(service)
+	// Config is read from disk, but no container runtime is consulted.
+	app.apiDetector = dockerlessAPIDetector()
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -474,4 +478,12 @@ func TestRunHelpForInspectCommandShowsSelectionOptions(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatalf("expected no stderr output, got %q", stderr.String())
 	}
+}
+
+// dockerlessAPIDetector is the real capability detector told that no
+// container runtime is reachable. Inspection still reads configuration from
+// disk, as it must, but never consults Docker, so these tests behave the same
+// on a host with or without it.
+func dockerlessAPIDetector() discovery.APICapabilityDetector {
+	return discovery.NewAPICapabilityDetectorWithContainerCLI("docker", discovery.WithoutDockerInspect())
 }

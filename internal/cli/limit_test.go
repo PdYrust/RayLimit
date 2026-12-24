@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -37,6 +39,18 @@ type stubSessionEvidenceProvider struct {
 	result discovery.SessionEvidenceResult
 	err    error
 	calls  int
+	// inbounds maps an inbound tag to the users the stub reports for it.
+	inbounds map[string][]string
+	// inboundErr, when set, is returned by InboundUsers.
+	inboundErr error
+}
+
+// InboundUsers reports the stub's configured users for one inbound tag.
+func (s *stubSessionEvidenceProvider) InboundUsers(_ context.Context, _ discovery.SessionRuntime, inboundTag string) ([]string, error) {
+	if s.inboundErr != nil {
+		return nil, s.inboundErr
+	}
+	return append([]string(nil), s.inbounds[inboundTag]...), nil
 }
 
 func (s *stubSessionEvidenceProvider) ObserveSessions(_ context.Context, runtime discovery.SessionRuntime) (discovery.SessionEvidenceResult, error) {
@@ -1851,16 +1865,165 @@ func TestRunLimitBlockedExecutionDiagnosticUsesStructuredTargetFields(t *testing
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 
-	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "all", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
+	// A specific IP: this test is about the structured diagnostic format of a
+	// tc-observation failure. `--ip all` without a socket mark is refused
+	// earlier by its own guard, with a different diagnostic.
+	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "203.0.113.10", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
 
 	if exitCode != exitCodeFailure {
 		t.Fatalf("expected exit code %d, got %d", exitCodeFailure, exitCode)
 	}
-	if !strings.Contains(stdout.String(), "IP aggregation: shared\n") {
-		t.Fatalf("expected shared aggregation in text output, got %q", stdout.String())
+	if !strings.Contains(stdout.String(), "203.0.113.10") {
+		t.Fatalf("expected the specific ip target in text output, got %q", stdout.String())
 	}
-	expected := "error execution: limit execution blocked | mode=execute operation=limit target=\"ip all\" ip_aggregation=shared error=\"real execution requires observed tc state; tc state inspection failed: tc unavailable; rerun with --allow-missing-tc-state to execute without observation\"\n"
+	expected := "error execution: limit execution blocked | mode=execute operation=limit target=\"ip 203.0.113.10\" error=\"real execution requires observed tc state; tc state inspection failed: tc unavailable; rerun with --allow-missing-tc-state to execute without observation\"\n"
 	if got := stderr.String(); got != expected {
 		t.Fatalf("unexpected execution diagnostic output: %q", got)
+	}
+}
+
+// `--ip all` without a socket mark has no filter that matches only this
+// runtime; the only thing tc could install is a matchall that throttles the
+// whole device. The command must refuse, install nothing, and say what to add.
+func TestRunLimitIPAllExecuteIsRefusedWithoutSocketMark(t *testing.T) {
+	service := &stubDiscoveryService{
+		result: discovery.Result{Targets: []discovery.RuntimeTarget{testLimitRuntimeTarget()}},
+	}
+	app := NewApp(service)
+	app.tcRunner = &stubTCRunner{}
+	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
+
+	var stdout, stderr bytes.Buffer
+	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "all", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
+
+	if exitCode != exitCodeFailure {
+		t.Fatalf("expected the shared baseline to be refused, got exit code %d\nstdout:\n%s", exitCode, stdout.String())
+	}
+	for _, want := range []string{"sockopt", "mark"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("the refusal must tell the operator to add a sockopt mark; missing %q in %q", want, stderr.String())
+		}
+	}
+	if strings.Contains(stderr.String(), "matchall") {
+		t.Fatalf("a matchall baseline would throttle the whole device and must never be proposed: %q", stderr.String())
+	}
+	for _, command := range app.tcRunner.(*stubTCRunner).commands {
+		if slices.Contains(command.Args, "add") || slices.Contains(command.Args, "replace") {
+			t.Fatalf("a refused --ip all must not install anything, ran %+v", command)
+		}
+	}
+}
+
+// With a socket mark the same command is concrete and may execute.
+func TestRunLimitIPAllExecuteIsAllowedWithSocketMark(t *testing.T) {
+	target := testLimitRuntimeTarget()
+	target.APICapability = &discovery.APICapability{
+		Status:     discovery.APICapabilityStatusLikelyConfigured,
+		Reason:     "test",
+		SocketMark: 255,
+	}
+	service := &stubDiscoveryService{result: discovery.Result{Targets: []discovery.RuntimeTarget{target}}}
+	app := NewApp(service)
+	runner := &stubTCRunner{}
+	app.tcRunner = runner
+	app.tcInspector = &stubTCStateInspector{}
+	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
+
+	var stdout, stderr bytes.Buffer
+	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "all", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
+
+	if exitCode != 0 {
+		t.Fatalf("expected the marked shared baseline to execute, got exit code %d\nstderr:\n%s", exitCode, stderr.String())
+	}
+	sawFW := false
+	for _, command := range runner.commands {
+		if slices.Contains(command.Args, "fw") {
+			sawFW = true
+		}
+		if slices.Contains(command.Args, "matchall") {
+			t.Fatalf("a matchall baseline would throttle the whole device, ran %+v", command)
+		}
+	}
+	if !sawFW {
+		t.Fatalf("expected a fw filter keyed on the socket mark, ran %+v", runner.commands)
+	}
+}
+
+// --inbound A --per-ip limits every user of inbound A separately: the users
+// come from Xray's inbound user list, the IPs from the online evidence, and
+// only the intersection becomes concrete per-IP work. Users of another
+// inbound who are online are left alone, and an inbound with no user list
+// (SOCKS) is refused with a clear reason.
+func TestRunLimitInboundPerIPLimitsOnlyThatInboundsUsers(t *testing.T) {
+	service := &stubDiscoveryService{result: discovery.Result{Targets: []discovery.RuntimeTarget{testLimitRuntimeTarget()}}}
+	app := NewApp(service)
+	app.tcRunner = &stubTCRunner{}
+	app.tcInspector = &stubTCStateInspector{}
+	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
+	runtime := discovery.SessionRuntime{Source: discovery.DiscoverySourceHostProcess, Name: "edge-a", HostPID: 4242}
+	app.sessionEvidence = &stubSessionEvidenceProvider{
+		inbounds: map[string][]string{"A": {"alice", "bob"}},
+		result: discovery.SessionEvidenceResult{
+			Provider: "xray_api", Runtime: runtime,
+			Evidence: []discovery.SessionEvidence{
+				{Session: discovery.Session{ID: "xray-online-ip:alice|203.0.113.10", Runtime: runtime, Client: discovery.SessionClient{IP: "203.0.113.10"}}},
+				{Session: discovery.Session{ID: "xray-online-ip:bob|203.0.113.11", Runtime: runtime, Client: discovery.SessionClient{IP: "203.0.113.11"}}},
+				// carol is online, but through another inbound: must not be touched
+				{Session: discovery.Session{ID: "xray-online-ip:carol|203.0.113.12", Runtime: runtime, Client: discovery.SessionClient{IP: "203.0.113.12"}}},
+			},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode := app.Run([]string{"limit", "--format", "json", "--pid", "4242", "--inbound", "A", "--per-ip", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
+	if exitCode != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", exitCode, stderr.String())
+	}
+	var report limitReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !slices.Equal(report.PerIPInboundUsers, []string{"alice", "bob"}) {
+		t.Fatalf("inbound users = %q, want [alice bob]", report.PerIPInboundUsers)
+	}
+	if !slices.Equal(report.PerIPExpansion.ClientIPs, []string{"203.0.113.10", "203.0.113.11"}) {
+		t.Fatalf("client IPs = %q, want only A's users' IPs (carol is on another inbound)", report.PerIPExpansion.ClientIPs)
+	}
+	for _, command := range app.tcRunner.(*stubTCRunner).commands {
+		if slices.Contains(command.Args, "203.0.113.12") {
+			t.Fatalf("a user of another inbound was limited: %+v", command)
+		}
+	}
+}
+
+func TestRunLimitInboundPerIPRefusesAnInboundWithoutAUserList(t *testing.T) {
+	service := &stubDiscoveryService{result: discovery.Result{Targets: []discovery.RuntimeTarget{testLimitRuntimeTarget()}}}
+	app := NewApp(service)
+	app.tcRunner = &stubTCRunner{}
+	app.tcInspector = &stubTCStateInspector{}
+	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
+	app.sessionEvidence = &stubSessionEvidenceProvider{
+		inboundErr: fmt.Errorf("%w: inbound %q", discovery.ErrInboundNotUserManager, "socks-in"),
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode := app.Run([]string{"limit", "--format", "json", "--pid", "4242", "--inbound", "socks-in", "--per-ip", "--device", "eth0", "--direction", "upload", "--rate", "2048", "--execute"}, &stdout, &stderr)
+	if exitCode == 0 {
+		t.Fatalf("an inbound with no user list must be refused, got exit 0\n%s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "user list") {
+		t.Fatalf("the refusal must say why: %q", stderr.String())
+	}
+	if len(app.tcRunner.(*stubTCRunner).commands) != 0 {
+		t.Fatalf("nothing may be installed for a refused per-IP limit, ran %+v", app.tcRunner.(*stubTCRunner).commands)
+	}
+}
+
+func TestRunLimitPerIPFlagRequiresInbound(t *testing.T) {
+	app := NewApp(&stubDiscoveryService{})
+	var stdout, stderr bytes.Buffer
+	exitCode := app.Run([]string{"limit", "--pid", "4242", "--ip", "203.0.113.10", "--per-ip", "--device", "eth0", "--direction", "upload", "--rate", "2048"}, &stdout, &stderr)
+	if exitCode == 0 || !strings.Contains(stderr.String(), "--per-ip is only valid with --inbound") {
+		t.Fatalf("--per-ip without --inbound must be rejected, got exit %d: %q", exitCode, stderr.String())
 	}
 }

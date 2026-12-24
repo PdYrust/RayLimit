@@ -190,6 +190,9 @@ type limitObservedState struct {
 	Applied     []limiter.AppliedState
 	TCSnapshot  tc.Snapshot
 	NFTSnapshot tc.NftablesSnapshot
+	// LegacyKeys is set when the removal targets state keyed the way an older
+	// build keyed it, so the plan is derived under those keys as well.
+	LegacyKeys bool
 }
 
 type limitConcretePreviewResult struct {
@@ -392,12 +395,16 @@ type limitReport struct {
 	RateBytes        int64                        `json:"rate_bytes_per_second,omitempty"`
 	PolicyEvaluation *limitPolicyEvaluationReport `json:"policy_evaluation,omitempty"`
 	PerIPExpansion   *limitPerIPExpansionReport   `json:"per_ip_expansion,omitempty"`
-	DirectAttachment *limitDirectAttachmentReport `json:"direct_attachment,omitempty"`
-	Observation      *limitObservationReport      `json:"observation,omitempty"`
-	Decision         *limitDecisionReport         `json:"decision,omitempty"`
-	Plan             *tc.Plan                     `json:"plan,omitempty"`
-	Results          []tc.Result                  `json:"results,omitempty"`
-	ProviderErrors   []discovery.ProviderError    `json:"provider_errors,omitempty"`
+	// PerIPInboundUsers lists, for --inbound <tag> --per-ip, the users Xray
+	// reported for the inbound, so the operator sees which users the per-IP
+	// expansion was restricted to.
+	PerIPInboundUsers []string                     `json:"per_ip_inbound_users,omitempty"`
+	DirectAttachment  *limitDirectAttachmentReport `json:"direct_attachment,omitempty"`
+	Observation       *limitObservationReport      `json:"observation,omitempty"`
+	Decision          *limitDecisionReport         `json:"decision,omitempty"`
+	Plan              *tc.Plan                     `json:"plan,omitempty"`
+	Results           []tc.Result                  `json:"results,omitempty"`
+	ProviderErrors    []discovery.ProviderError    `json:"provider_errors,omitempty"`
 }
 
 func (r limitReport) hasPlannedWork() bool {
@@ -499,6 +506,7 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 	flags.Int64Var(&rate, "rate", rate, "rate limit in bytes per second")
 	flags.StringVar(&ip, "ip", ip, "client IPv4 or IPv6 address or all")
 	flags.StringVar(&ipAggregation, "ip-aggregation", ipAggregation, "IP aggregation mode for --ip all")
+	perIP := flags.Bool("per-ip", false, "with --inbound: limit every user of that inbound separately, each at the requested rate")
 	flags.StringVar(&inbound, "inbound", inbound, "inbound tag")
 	flags.StringVar(&outbound, "outbound", outbound, "outbound tag")
 	flags.BoolVar(&unlimited, "unlimited", unlimited, "create a specific IP unlimited exception")
@@ -535,6 +543,7 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 			Inbound:       strings.TrimSpace(inbound),
 			Outbound:      strings.TrimSpace(outbound),
 			IPAggregation: policy.IPAggregationMode(strings.ToLower(strings.TrimSpace(ipAggregation))),
+			PerIP:         *perIP,
 		},
 		device:              strings.TrimSpace(device),
 		direction:           tc.Direction(strings.TrimSpace(direction)),
@@ -592,7 +601,7 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 }
 
 func (a App) limitReport(ctx context.Context, target discovery.RuntimeTarget, options limitOptions, providerErrors []discovery.ProviderError) (limitReport, error) {
-	if options.target.NormalizedIPAggregation() == policy.IPAggregationModePerIP {
+	if options.target.NormalizedIPAggregation() == policy.IPAggregationModePerIP || options.target.PerIP {
 		return a.limitPerIPReport(ctx, target, options, providerErrors)
 	}
 
@@ -614,10 +623,28 @@ func (a App) limitReport(ctx context.Context, target discovery.RuntimeTarget, op
 	return preview.Report, nil
 }
 
-func (a App) limitPerIPReport(ctx context.Context, target discovery.RuntimeTarget, options limitOptions, providerErrors []discovery.ProviderError) (limitReport, error) {
-	runtime, err := discovery.SessionRuntimeFromTarget(target)
+// sessionRuntimeFor binds the selected runtime, after reading its
+// configuration once so the socket mark the inbounds share is known. The
+// shared `--ip all` baseline is the only subject that depends on it; for
+// every other subject an unreadable config changes nothing.
+func (a App) sessionRuntimeFor(ctx context.Context, target discovery.RuntimeTarget) (discovery.SessionRuntime, error) {
+	enriched, err := a.apiDetectorFor().EnrichTarget(ctx, target)
 	if err != nil {
-		return limitReport{}, fmt.Errorf("failed to bind selected runtime: %w", err)
+		// Keep going with what discovery already knows rather than failing a
+		// command that may not need the config at all.
+		enriched = target
+	}
+	runtime, err := discovery.SessionRuntimeFromTarget(enriched)
+	if err != nil {
+		return discovery.SessionRuntime{}, fmt.Errorf("failed to bind selected runtime: %w", err)
+	}
+	return runtime, nil
+}
+
+func (a App) limitPerIPReport(ctx context.Context, target discovery.RuntimeTarget, options limitOptions, providerErrors []discovery.ProviderError) (limitReport, error) {
+	runtime, err := a.sessionRuntimeFor(ctx, target)
+	if err != nil {
+		return limitReport{}, err
 	}
 
 	session := discovery.Session{Runtime: runtime}
@@ -653,6 +680,21 @@ func (a App) limitPerIPReport(ctx context.Context, target discovery.RuntimeTarge
 	evidenceResult, err := a.sessionEvidenceProvider().ObserveSessions(ctx, runtime)
 	if err != nil {
 		return report, fmt.Errorf("failed to observe live client IP evidence: %w", err)
+	}
+
+	// --inbound <tag> --per-ip: Xray reports online IPs per user, not per
+	// inbound, so keep only the users configured on that inbound. Each one
+	// becomes its own per-IP limit below.
+	if options.target.PerIP {
+		inboundUsers, usersErr := a.sessionEvidenceProvider().InboundUsers(ctx, runtime, options.target.Value())
+		if usersErr != nil {
+			return report, usersErr
+		}
+		if len(inboundUsers) == 0 {
+			return report, fmt.Errorf("inbound %q exposes no users; a per-IP limit needs a protocol with a user list such as VLESS, VMess or Trojan", options.target.Value())
+		}
+		evidenceResult = evidenceResult.RestrictToUsers(inboundUsers)
+		report.PerIPInboundUsers = inboundUsers
 	}
 
 	clientIPs := limitPerIPClientIPs(evidenceResult)
@@ -757,9 +799,9 @@ func (a App) limitPerIPReport(ctx context.Context, target discovery.RuntimeTarge
 }
 
 func (a App) limitConcretePreview(ctx context.Context, target discovery.RuntimeTarget, selection limitTargetSelection, options limitOptions, providerErrors []discovery.ProviderError) (limitConcretePreviewResult, error) {
-	runtime, err := discovery.SessionRuntimeFromTarget(target)
+	runtime, err := a.sessionRuntimeFor(ctx, target)
 	if err != nil {
-		return limitConcretePreviewResult{}, fmt.Errorf("failed to bind selected runtime: %w", err)
+		return limitConcretePreviewResult{}, err
 	}
 
 	session := discovery.Session{Runtime: runtime}
@@ -847,6 +889,16 @@ func (a App) limitConcretePreview(ctx context.Context, target discovery.RuntimeT
 			if executionPlan.MarkAttachment == nil || executionPlan.MarkAttachment.Readiness != tc.BindingReadinessReady {
 				report.ExecutionBlocked = true
 				report.ExecutionNote = blockedOutboundApplyExecutionNote(executionPlan)
+				return limitConcretePreviewResult{Report: report, Plan: plan, Subject: subject, Desired: desired, ObservedState: observedState, ReconcileInput: reconcileInput}, errors.New(report.ExecutionNote)
+			}
+		case policy.TargetKindIP:
+			// The shared `--ip all` baseline has no filter that matches only
+			// this runtime unless its inbounds share a socket mark. Without
+			// one, the only thing tc could install is a matchall that
+			// throttles the whole device, so refuse and say what to add.
+			if strings.EqualFold(strings.TrimSpace(selection.IP), "all") && executionPlan.AttachmentExecution.Readiness != tc.BindingReadinessReady {
+				report.ExecutionBlocked = true
+				report.ExecutionNote = blockedIPAllApplyExecutionNote(executionPlan, runtime)
 				return limitConcretePreviewResult{Report: report, Plan: plan, Subject: subject, Desired: desired, ObservedState: observedState, ReconcileInput: reconcileInput}, errors.New(report.ExecutionNote)
 			}
 		}
@@ -1501,6 +1553,21 @@ func (a App) observeLimitState(ctx context.Context, target discovery.RuntimeTarg
 	observation.Available = true
 	observation.Reconcilable = true
 
+	// A limit applied by an older build (or before the runtime restarted, on
+	// an older build) is keyed on the process id, so it does not sit under the
+	// class id this build derives. For a removal that finds none of its own
+	// state, look once under the legacy id and, if that is what is installed,
+	// plan the removal against it so the stale class and filters are the ones
+	// taken down. Applying never takes this path: it must not adopt stale state.
+	legacyKeys := false
+	if operation == limitOperationRemove {
+		if legacyPlan, ok := a.legacyRemovePlan(ctx, target, subject, scope, inspectPlan, snapshot); ok {
+			inspectPlan = legacyPlan
+			legacyKeys = true
+			observation.ExpectedClassID = inspectPlan.Handles.ClassID
+		}
+	}
+
 	attachmentObservation, err := a.observeAttachmentState(ctx, inspectPlan, snapshot)
 	if err != nil {
 		return limitObservedState{}, err
@@ -1526,6 +1593,7 @@ func (a App) observeLimitState(ctx context.Context, target discovery.RuntimeTarg
 				observation.Error = fmt.Sprintf("observed class %s could not be fully parsed: %v", class.ClassID, err)
 				return limitObservedState{
 					Observation: observation,
+					LegacyKeys:  legacyKeys,
 					InspectPlan: inspectPlan,
 					TCSnapshot:  snapshot,
 					NFTSnapshot: attachmentObservation.NFTSnapshot,
@@ -1536,6 +1604,7 @@ func (a App) observeLimitState(ctx context.Context, target discovery.RuntimeTarg
 			observation.Error = fmt.Sprintf("observed class %s could not be reconciled: %v", class.ClassID, err)
 			return limitObservedState{
 				Observation: observation,
+				LegacyKeys:  legacyKeys,
 				InspectPlan: inspectPlan,
 				TCSnapshot:  snapshot,
 				NFTSnapshot: attachmentObservation.NFTSnapshot,
@@ -1598,6 +1667,7 @@ func (a App) observeLimitState(ctx context.Context, target discovery.RuntimeTarg
 
 	return limitObservedState{
 		Observation: observation,
+		LegacyKeys:  legacyKeys,
 		InspectPlan: inspectPlan,
 		Applied:     applied,
 		TCSnapshot:  snapshot,
@@ -1606,7 +1676,7 @@ func (a App) observeLimitState(ctx context.Context, target discovery.RuntimeTarg
 }
 
 func (a App) limitPlan(ctx context.Context, target discovery.RuntimeTarget, action limiter.Action, scope tc.Scope, observedState limitObservedState, operation limitOperation) (tc.Plan, error) {
-	plan, err := a.planWithAttachments(ctx, target, action, scope)
+	plan, err := a.planWith(ctx, target, action, scope, observedState.LegacyKeys)
 	if err != nil {
 		return tc.Plan{}, err
 	}
@@ -1704,6 +1774,20 @@ func blockedInboundRemoveExecutionNote(plan tc.Plan) string {
 	return "real inbound remove execution requires the same concrete inbound mark-backed attachment path used for apply cleanup"
 }
 
+// blockedIPAllApplyExecutionNote explains why a shared `--ip all` limit was
+// not applied, in the operator's terms: what is missing and where to add it.
+func blockedIPAllApplyExecutionNote(plan tc.Plan, runtime discovery.SessionRuntime) string {
+	reason := strings.TrimSpace(plan.AttachmentExecution.Reason)
+	if reason == "" {
+		reason = "the shared all-IP baseline could not derive a concrete attachment rule"
+	}
+	note := reason + "; add the same non-zero \"mark\" under streamSettings.sockopt on every client inbound of this Xray and restart it, then run the command again"
+	if runtime.SocketMark == 0 && runtime.Name != "" {
+		note += fmt.Sprintf(" (runtime %q currently has no usable socket mark)", runtime.Name)
+	}
+	return note
+}
+
 func blockedOutboundApplyExecutionNote(plan tc.Plan) string {
 	if plan.MarkAttachment != nil && strings.TrimSpace(plan.MarkAttachment.Reason) != "" {
 		return fmt.Sprintf("real outbound apply execution requires one concrete outbound mark-backed attachment path; %s", strings.TrimSpace(plan.MarkAttachment.Reason))
@@ -1725,7 +1809,7 @@ func (a App) planner() tcPlanner {
 		return a.limiterPlanner
 	}
 
-	return tc.Planner{Binary: strings.TrimSpace(a.overrides.tcBinary)}
+	return tc.Planner{Binary: strings.TrimSpace(a.overrides.tcBinary), NftBinary: strings.TrimSpace(a.overrides.nftBinary)}
 }
 
 func (a App) inspector() tcStateInspector {
@@ -1733,7 +1817,7 @@ func (a App) inspector() tcStateInspector {
 		return a.tcInspector
 	}
 
-	return tc.Inspector{Runner: a.tcRunner}
+	return tc.Inspector{Runner: a.tcRunner, Binary: strings.TrimSpace(a.overrides.tcBinary)}
 }
 
 func (a App) nftablesInspector() nftablesStateInspector {
@@ -1768,12 +1852,53 @@ func (a App) sessionEvidenceProvider() sessionEvidenceProvider {
 	provider := discovery.NewXraySessionEvidenceProvider(a.discovery)
 	provider.XrayBinaryOverride = strings.TrimSpace(a.overrides.xrayBinary)
 	provider.ContainerCLI = strings.TrimSpace(a.overrides.containerCLI)
-	provider.APIDetector = discovery.NewAPICapabilityDetectorWithContainerCLI(a.overrides.containerCLI)
+	if injected, ok := a.apiDetector.(discovery.APICapabilityDetector); ok && a.apiDetector != nil {
+		provider.APIDetector = injected
+	} else {
+		provider.APIDetector = discovery.NewAPICapabilityDetectorWithContainerCLI(a.overrides.containerCLI)
+	}
 	return provider
 }
 
+// legacyRemovePlan looks for a limit this build cannot see: one keyed on the
+// process id, as older builds did. It reports the inspect plan under those
+// keys only when exactly that class is installed and nothing sits under the
+// current id. Applying never takes this path; it must not adopt stale state.
+func (a App) legacyRemovePlan(ctx context.Context, target discovery.RuntimeTarget, subject limiter.Subject, scope tc.Scope, current tc.Plan, snapshot tc.Snapshot) (tc.Plan, bool) {
+	// Containers were always keyed on their id, which has not changed.
+	if subject.Binding.Runtime.HostPID == 0 {
+		return tc.Plan{}, false
+	}
+	if _, ok := snapshot.Class(current.Handles.ClassID); ok {
+		return tc.Plan{}, false
+	}
+	legacyID := tc.LegacyClassID(subject, scope.Direction, current.Handles.RootHandle)
+	if legacyID == current.Handles.ClassID {
+		return tc.Plan{}, false
+	}
+	if _, ok := snapshot.Class(legacyID); !ok {
+		return tc.Plan{}, false
+	}
+
+	legacy, err := a.planWith(ctx, target, limiter.Action{Kind: limiter.ActionInspect, Subject: subject}, scope, true)
+	if err != nil {
+		return tc.Plan{}, false
+	}
+	return legacy, true
+}
+
 func (a App) planWithAttachments(ctx context.Context, target discovery.RuntimeTarget, action limiter.Action, scope tc.Scope) (tc.Plan, error) {
-	plan, err := a.planner().Plan(action, scope)
+	return a.planWith(ctx, target, action, scope, false)
+}
+
+// planWith is planWithAttachments with the key generation chosen by the
+// caller: the restart-stable keys, or the legacy process-id keys.
+func (a App) planWith(ctx context.Context, target discovery.RuntimeTarget, action limiter.Action, scope tc.Scope, legacyKeys bool) (tc.Plan, error) {
+	var planner tcPlanner = a.planner()
+	if legacyKeys {
+		planner = tc.Planner{Binary: strings.TrimSpace(a.overrides.tcBinary), NftBinary: strings.TrimSpace(a.overrides.nftBinary), LegacyKeys: true}
+	}
+	plan, err := planner.Plan(action, scope)
 	if err != nil {
 		return tc.Plan{}, err
 	}

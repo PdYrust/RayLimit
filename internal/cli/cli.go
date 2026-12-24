@@ -30,6 +30,23 @@ type tcPlanner interface {
 	Plan(action limiter.Action, scope tc.Scope) (tc.Plan, error)
 }
 
+// apiCapabilityDetector is the part of discovery.APICapabilityDetector the
+// commands use. It is an interface so a test can supply a detector that never
+// reaches for a container runtime.
+type apiCapabilityDetector interface {
+	EnrichTarget(ctx context.Context, target discovery.RuntimeTarget) (discovery.RuntimeTarget, error)
+	EnrichTargets(ctx context.Context, targets []discovery.RuntimeTarget) ([]discovery.RuntimeTarget, error)
+}
+
+// apiDetectorFor returns the API capability detector for the app: an injected
+// one, or the real one for the configured container CLI.
+func (a App) apiDetectorFor() apiCapabilityDetector {
+	if a.apiDetector != nil {
+		return a.apiDetector
+	}
+	return discovery.NewAPICapabilityDetectorWithContainerCLI(a.overrides.containerCLI)
+}
+
 type tcStateInspector interface {
 	Inspect(ctx context.Context, req tc.InspectRequest) (tc.Snapshot, []tc.Result, error)
 }
@@ -48,6 +65,7 @@ type outboundMarkSelectorDeriver interface {
 
 type sessionEvidenceProvider interface {
 	ObserveSessions(ctx context.Context, runtime discovery.SessionRuntime) (discovery.SessionEvidenceResult, error)
+	InboundUsers(ctx context.Context, runtime discovery.SessionRuntime, inboundTag string) ([]string, error)
 }
 
 type App struct {
@@ -59,6 +77,7 @@ type App struct {
 	inboundSelector  inboundMarkSelectorDeriver
 	outboundSelector outboundMarkSelectorDeriver
 	sessionEvidence  sessionEvidenceProvider
+	apiDetector      apiCapabilityDetector
 	privilegeStatus  func() privilege.Status
 	logging          loggingModel
 	overrides        cliOverrides
@@ -119,7 +138,7 @@ func NewApp(discoverySvc discoveryService) App {
 // accessors honor the resolved runtime-binary overrides.
 func newAppWithOverrides(overrides cliOverrides) App {
 	return App{
-		discovery: discovery.NewDefaultServiceWithContainerCLI(overrides.containerCLI),
+		discovery: discovery.NewDefaultServiceWithOverrides(overrides.containerCLI, overrides.xrayBinary),
 		logging:   currentLoggingModel(),
 		overrides: overrides,
 	}
@@ -399,7 +418,7 @@ func writeRootHelp(w io.Writer, commands []command) {
 	_, _ = io.WriteString(w, "  -h, -help, --help      Show command help\n")
 	_, _ = io.WriteString(w, "  -version, --version    Print brief version information\n")
 	_, _ = io.WriteString(w, "\nGlobal overrides (place before the command; flag wins over env var):\n")
-	_, _ = io.WriteString(w, "  --xray-binary <path>     Override the Xray binary path/name (env RAYLIMIT_XRAY_BINARY)\n")
+	_, _ = io.WriteString(w, "  --xray-binary <path>     Also discover a running Xray fork whose binary (path or name) is not an xray name, and use it for API queries (env RAYLIMIT_XRAY_BINARY)\n")
 	_, _ = io.WriteString(w, "  --container-cli <name>   Container CLI for discovery and queries (env RAYLIMIT_CONTAINER_CLI; default docker; supports podman, nerdctl)\n")
 	_, _ = io.WriteString(w, "  --tc-binary <path>       Override the tc binary path (env RAYLIMIT_TC_BINARY)\n")
 	_, _ = io.WriteString(w, "  --nft-binary <path>      Override the nft binary path (env RAYLIMIT_NFT_BINARY)\n")
