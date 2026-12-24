@@ -167,6 +167,10 @@ The plan section shows the action kind and the commands RayLimit would run or di
 
 These sections tell you whether execution was blocked, whether commands were actually executed, and whether the result was plan-ready, no changes, blocked, executed, or failed.
 
+### Buffer
+
+With `--inbound`, the report ends with a `Buffer` section. It says whether that inbound caps the data Xray queues for a slow client. See [Traffic Loss](../reference/troubleshooting#traffic-loss-the-buffer-section-of-limit) for what it means and what to do about it.
+
 ## High-Value Examples
 
 Runtime-local shared all-IP baseline (default):

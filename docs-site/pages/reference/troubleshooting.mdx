@@ -164,3 +164,41 @@ That usually points to runtime configuration evidence:
 - proxy or dialer-proxy indirection
 
 Those paths need cleaner runtime evidence before live execution becomes safe.
+
+## Traffic Loss: The `Buffer` Section Of `limit`
+
+Your server reaches the origin fast; the client is on a slow mobile link. Xray pulls data at the server's speed and holds whatever the client has not received yet, about 2.5 MB per connection by default. If the client drops, that traffic is gone: you paid for it and nobody used it. Measured on a real link, this is where most of the loss comes from, not from the rate limit itself.
+
+`limit --inbound <tag>` reads the inbound's config and reports one of three things:
+
+- `Inbound "<tag>" caps queued data at N bytes (TCP_NOTSENT_LOWAT).` The inbound already has the cap.
+- `Inbound "<tag>" has no cap on queued data ...` followed by a `streamSettings` snippet. The inbound has no cap, and the snippet is the one that works.
+- `Whether inbound "<tag>" caps queued data could not be checked: <reason>`. RayLimit could not read the config, or found no inbound with that tag, and does not guess.
+
+### Adding The Cap
+
+Put the printed snippet on that inbound in the Xray config, next to its other `streamSettings`, then restart Xray:
+
+```json
+{"sockopt":{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]}}
+```
+
+If the inbound already has a `streamSettings.sockopt` (for example the `mark` that `--ip all` needs), add `customSockopt` inside that same `sockopt`; do not replace it.
+
+The cap is per inbound, so an inbound at 10 Mbps and one at 1 Mbps can each carry their own. `32768` is one value that suits every speed: on a real Xray it left the transfer time unchanged, because the option does not shrink the TCP window, while the data held for a stalled client fell from 2.5 MB to 24 KB.
+
+### The Shape Must Be Exact
+
+Xray accepts a wrong `customSockopt` as a valid config and then silently never applies it, so a mistyped cap looks exactly like no cap. Every field is a string, and `level` and `opt` are numbers:
+
+- `system` must be exactly `linux`. `Linux` is skipped.
+- `network` must be exactly `tcp`.
+- `level` is `"6"` and `opt` is `"25"`. Names such as `"IPPROTO_TCP"` and `"TCP_NOTSENT_LOWAT"` decode to zero and never apply.
+- No spaces around values.
+
+After you change the config, run the same `limit --inbound` command again. It reads the inbound afresh and must now report the cap; if it still says there is none, the shape is wrong or the panel has not written your change to the file Xray runs with.
+
+### Why RayLimit Does Not Write The Config
+
+Panels rebuild the Xray config from their own database, so a change written into the file would be overwritten on the next user edit. RayLimit reads the config and shows the snippet instead, which works with every panel. If your panel has a place for custom `streamSettings` per inbound, put the snippet there so it survives.
+

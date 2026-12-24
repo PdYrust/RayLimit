@@ -398,13 +398,17 @@ type limitReport struct {
 	// PerIPInboundUsers lists, for --inbound <tag> --per-ip, the users Xray
 	// reported for the inbound, so the operator sees which users the per-IP
 	// expansion was restricted to.
-	PerIPInboundUsers []string                     `json:"per_ip_inbound_users,omitempty"`
-	DirectAttachment  *limitDirectAttachmentReport `json:"direct_attachment,omitempty"`
-	Observation       *limitObservationReport      `json:"observation,omitempty"`
-	Decision          *limitDecisionReport         `json:"decision,omitempty"`
-	Plan              *tc.Plan                     `json:"plan,omitempty"`
-	Results           []tc.Result                  `json:"results,omitempty"`
-	ProviderErrors    []discovery.ProviderError    `json:"provider_errors,omitempty"`
+	PerIPInboundUsers []string `json:"per_ip_inbound_users,omitempty"`
+	// InboundBuffer reports, for --inbound, whether that inbound caps the
+	// data Xray queues for a slow client, with the config snippet to add
+	// when it does not.
+	InboundBuffer    *discovery.InboundBufferAdvice `json:"inbound_buffer,omitempty"`
+	DirectAttachment *limitDirectAttachmentReport   `json:"direct_attachment,omitempty"`
+	Observation      *limitObservationReport        `json:"observation,omitempty"`
+	Decision         *limitDecisionReport           `json:"decision,omitempty"`
+	Plan             *tc.Plan                       `json:"plan,omitempty"`
+	Results          []tc.Result                    `json:"results,omitempty"`
+	ProviderErrors   []discovery.ProviderError      `json:"provider_errors,omitempty"`
 }
 
 func (r limitReport) hasPlannedWork() bool {
@@ -586,6 +590,12 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 	}
 
 	report, execErr := a.limitReport(ctx, selectedTargets[0], options, result.ProviderErrors)
+	// The buffer advice is attached after the limit's own outcome is known,
+	// so it is reported whether or not the limit succeeded: the loss that
+	// follows a slow client does not depend on this run's exit code.
+	if options.target.Inbound != "" {
+		report.InboundBuffer = a.inboundBufferAdvice(ctx, selectedTargets[0], options.target.Inbound)
+	}
 	if err := writeLimitReport(streams.stdout, options.format, report); err != nil {
 		fields := append(report.logFields(), errorLogField(err))
 		streams.diag.Errorw(logPhaseOutput, "failed to render limit result", fields...)
@@ -1832,6 +1842,27 @@ func (a App) nftablesInspector() nftablesStateInspector {
 	return tc.NftablesInspector{Runner: a.tcRunner, Binary: strings.TrimSpace(a.overrides.nftBinary)}
 }
 
+// inboundBufferAdvice asks about one inbound and turns any failure into
+// "not inspected" with the reason. The advice must never change the outcome
+// of the limit itself.
+func (a App) inboundBufferAdvice(ctx context.Context, target discovery.RuntimeTarget, inboundTag string) *discovery.InboundBufferAdvice {
+	var adviser inboundBufferAdviser
+	if a.inboundBuffer != nil {
+		adviser = a.inboundBuffer
+	} else {
+		adviser = discovery.NewInboundBufferAdviser()
+	}
+	advice, err := adviser.Advise(ctx, target, inboundTag)
+	if err != nil {
+		return &discovery.InboundBufferAdvice{
+			Tag:    inboundTag,
+			State:  discovery.InboundBufferNotInspected,
+			Reason: fmt.Sprintf("the inbound's queued-data cap could not be checked: %v", err),
+		}
+	}
+	return &advice
+}
+
 func (a App) inboundSelectorDeriver() inboundMarkSelectorDeriver {
 	if a.inboundSelector != nil {
 		return a.inboundSelector
@@ -2418,6 +2449,30 @@ func writeLimitText(w io.Writer, report limitReport) {
 	writeExecutionStatusText(w, "", report.ExecutionBlocked, report.ExecutionNote, report.Results)
 	writeExecutionResultsSection(w, report.Results)
 	writeOutcomeSummary(w, report.Mode, report.ExecutionBlocked, report.hasPlannedWork(), report.noOp(), report.Results)
+	writeInboundBufferText(w, report.InboundBuffer)
+}
+
+// writeInboundBufferText reports whether the limited inbound caps the data
+// Xray queues for a slow client. The server reaches the origin fast and the
+// client is slow, so without a cap Xray holds megabytes the client has not
+// received, and that traffic is lost when the client drops. The cap is one
+// sockopt on the inbound, and RayLimit shows it rather than writing it: a
+// panel rebuilds the Xray config and would drop the change.
+func writeInboundBufferText(w io.Writer, advice *discovery.InboundBufferAdvice) {
+	if advice == nil {
+		return
+	}
+	writeTextSectionHeading(w, "Buffer")
+	switch advice.State {
+	case discovery.InboundBufferCapped:
+		_, _ = fmt.Fprintf(w, "Inbound %q caps queued data at %d bytes (TCP_NOTSENT_LOWAT).\n", advice.Tag, advice.NotsentLowat)
+	case discovery.InboundBufferUncapped:
+		_, _ = fmt.Fprintf(w, "Inbound %q has no cap on queued data: the traffic Xray pulls from the origin for a slow client is unbounded, and is lost when that client drops.\n", advice.Tag)
+		_, _ = io.WriteString(w, "Add this to that inbound in the Xray config, then restart Xray (it belongs next to the inbound's other settings):\n")
+		_, _ = fmt.Fprintf(w, "  %s\n", advice.Snippet)
+	default:
+		_, _ = fmt.Fprintf(w, "Whether inbound %q caps queued data could not be checked: %s\n", advice.Tag, advice.Reason)
+	}
 }
 
 func writeLimitPolicyEvaluationText(w io.Writer, prefix string, report limitPolicyEvaluationReport) {

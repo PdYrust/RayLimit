@@ -2052,3 +2052,151 @@ func TestLimitPerIPExpansionNoteTellsWhereNoSessionsComesFrom(t *testing.T) {
 		t.Fatalf("the note must be conditional: an empty runtime is also a valid no_sessions, got %q", note)
 	}
 }
+
+// stubInboundBufferAdviser answers every Advise with one canned result and
+// records what it was asked about.
+type stubInboundBufferAdviser struct {
+	advice  discovery.InboundBufferAdvice
+	err     error
+	asked   []string
+	targets []discovery.RuntimeTarget
+}
+
+func (s *stubInboundBufferAdviser) Advise(_ context.Context, target discovery.RuntimeTarget, inboundTag string) (discovery.InboundBufferAdvice, error) {
+	s.asked = append(s.asked, inboundTag)
+	s.targets = append(s.targets, target)
+	return s.advice, s.err
+}
+
+func inboundLimitApp() (App, *stubTCRunner) {
+	service := &stubDiscoveryService{result: discovery.Result{Targets: []discovery.RuntimeTarget{testLimitRuntimeTarget()}}}
+	app := NewApp(service)
+	runner := &stubTCRunner{}
+	app.tcRunner = runner
+	app.tcInspector = &stubTCStateInspector{}
+	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
+	return app, runner
+}
+
+// Every `limit --inbound` run must report whether that inbound caps the data
+// queued for a slow client, and hand out the snippet when it does not. The
+// operator limits an inbound for its speed; the loss that follows is a
+// separate problem they would not know to look for.
+func TestRunLimitInboundReportsTheBufferAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"inbound", []string{"limit", "--format", "json", "--pid", "4242", "--inbound", "A", "--device", "eth0", "--direction", "upload", "--rate", "1048576"}},
+		{"inbound per-ip", []string{"limit", "--format", "json", "--pid", "4242", "--inbound", "A", "--per-ip", "--device", "eth0", "--direction", "upload", "--rate", "1024"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _ := inboundLimitApp()
+			runtime := discovery.SessionRuntime{Source: discovery.DiscoverySourceHostProcess, Name: "edge-a", HostPID: 4242}
+			app.sessionEvidence = &stubSessionEvidenceProvider{
+				inbounds: map[string][]string{"A": {"alice"}},
+				result: discovery.SessionEvidenceResult{Provider: "xray_api", Runtime: runtime, Evidence: []discovery.SessionEvidence{
+					{Session: discovery.Session{ID: "xray-online-ip:alice|203.0.113.10", Runtime: runtime, Client: discovery.SessionClient{IP: "203.0.113.10"}}},
+				}},
+			}
+			app.inboundBuffer = &stubInboundBufferAdviser{advice: discovery.InboundBufferAdvice{
+				Tag: "A", State: discovery.InboundBufferUncapped, Reason: "no TCP_NOTSENT_LOWAT", Snippet: discovery.InboundBufferSnippet,
+			}}
+
+			var stdout, stderr bytes.Buffer
+			if code := app.Run(tc.args, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit code = %d\nstderr:\n%s", code, stderr.String())
+			}
+			var report limitReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if report.InboundBuffer == nil || report.InboundBuffer.State != discovery.InboundBufferUncapped || report.InboundBuffer.Snippet != discovery.InboundBufferSnippet {
+				t.Fatalf("the report must carry the buffer advice: %#v", report.InboundBuffer)
+			}
+			adviser := app.inboundBuffer.(*stubInboundBufferAdviser)
+			if !slices.Equal(adviser.asked, []string{"A"}) {
+				t.Fatalf("the adviser must be asked about the limited inbound once, got %q", adviser.asked)
+			}
+		})
+	}
+}
+
+// The advice is a report, never a reason to fail the limit. An adviser error
+// must leave the limit's own outcome untouched.
+func TestRunLimitBufferAdviceNeverFailsTheLimit(t *testing.T) {
+	app, _ := inboundLimitApp()
+	app.sessionEvidence = &stubSessionEvidenceProvider{}
+	app.inboundBuffer = &stubInboundBufferAdviser{err: errors.New("config exploded")}
+
+	var stdout, stderr bytes.Buffer
+	code := app.Run([]string{"limit", "--format", "json", "--pid", "4242", "--inbound", "A", "--device", "eth0", "--direction", "upload", "--rate", "1048576"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("an advice error must not fail the limit: exit %d\n%s", code, stderr.String())
+	}
+	var report limitReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if report.InboundBuffer != nil && report.InboundBuffer.State != discovery.InboundBufferNotInspected {
+		t.Fatalf("a failed lookup must read as not inspected, got %#v", report.InboundBuffer)
+	}
+}
+
+// A target that is not an inbound has no inbound to advise about, so the
+// adviser must not be consulted at all.
+func TestRunLimitBufferAdviceOnlyForInboundTargets(t *testing.T) {
+	app, _ := inboundLimitApp()
+	app.sessionEvidence = &stubSessionEvidenceProvider{}
+	adviser := &stubInboundBufferAdviser{}
+	app.inboundBuffer = adviser
+
+	var stdout, stderr bytes.Buffer
+	if code := app.Run([]string{"limit", "--format", "json", "--pid", "4242", "--ip", "203.0.113.10", "--device", "eth0", "--direction", "upload", "--rate", "1048576"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d\n%s", code, stderr.String())
+	}
+	if len(adviser.asked) != 0 {
+		t.Fatalf("the adviser was consulted for a non-inbound target: %q", adviser.asked)
+	}
+	var report limitReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.InboundBuffer != nil {
+		t.Fatalf("a non-inbound run must not carry inbound buffer advice: %#v", report.InboundBuffer)
+	}
+}
+
+// The text report is what an operator actually reads. It must say in one
+// line whether the inbound caps queued data, and when it does not, show the
+// snippet to add. A capped or uninspectable inbound gets one line and no
+// snippet.
+func TestLimitTextReportsTheBufferAdvice(t *testing.T) {
+	run := func(advice discovery.InboundBufferAdvice) string {
+		app, _ := inboundLimitApp()
+		app.sessionEvidence = &stubSessionEvidenceProvider{}
+		app.inboundBuffer = &stubInboundBufferAdviser{advice: advice}
+		var stdout, stderr bytes.Buffer
+		if code := app.Run([]string{"limit", "--pid", "4242", "--inbound", "A", "--device", "eth0", "--direction", "upload", "--rate", "1048576"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d\n%s", code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	uncapped := run(discovery.InboundBufferAdvice{Tag: "A", State: discovery.InboundBufferUncapped, Snippet: discovery.InboundBufferSnippet})
+	for _, want := range []string{"Buffer", "unbounded", discovery.InboundBufferSnippet} {
+		if !strings.Contains(uncapped, want) {
+			t.Fatalf("uncapped text must contain %q:\n%s", want, uncapped)
+		}
+	}
+
+	capped := run(discovery.InboundBufferAdvice{Tag: "A", State: discovery.InboundBufferCapped, NotsentLowat: 32768})
+	if !strings.Contains(capped, "Buffer") || strings.Contains(capped, "customSockopt") {
+		t.Fatalf("a capped inbound must be confirmed in one line with no snippet:\n%s", capped)
+	}
+
+	unknown := run(discovery.InboundBufferAdvice{Tag: "A", State: discovery.InboundBufferNotInspected, Reason: "the config is inside a container"})
+	if !strings.Contains(unknown, "could not be checked") || !strings.Contains(unknown, "inside a container") || strings.Contains(unknown, "customSockopt") {
+		t.Fatalf("an uninspectable inbound must say so and why, with no snippet:\n%s", unknown)
+	}
+}

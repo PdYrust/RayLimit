@@ -59,6 +59,12 @@ type inboundMarkSelectorDeriver interface {
 	Derive(ctx context.Context, target discovery.RuntimeTarget, inboundTag string) (discovery.InboundMarkSelectorResult, error)
 }
 
+// inboundBufferAdviser reports whether one inbound caps the data queued for a
+// slow client. It is injectable so tests never read a real Xray config.
+type inboundBufferAdviser interface {
+	Advise(ctx context.Context, target discovery.RuntimeTarget, inboundTag string) (discovery.InboundBufferAdvice, error)
+}
+
 type outboundMarkSelectorDeriver interface {
 	Derive(ctx context.Context, target discovery.RuntimeTarget, outboundTag string) (discovery.OutboundMarkSelectorResult, error)
 }
@@ -75,6 +81,7 @@ type App struct {
 	nftInspector     nftablesStateInspector
 	tcRunner         tc.Runner
 	inboundSelector  inboundMarkSelectorDeriver
+	inboundBuffer    inboundBufferAdviser
 	outboundSelector outboundMarkSelectorDeriver
 	sessionEvidence  sessionEvidenceProvider
 	apiDetector      apiCapabilityDetector

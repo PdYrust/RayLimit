@@ -76,6 +76,9 @@ type xrayStreamConfig struct {
 type xraySocketConfig struct {
 	Mark        int32  `json:"mark"`
 	DialerProxy string `json:"dialerProxy"`
+	// CustomSockopt is Xray's raw setsockopt list. It is how a per-inbound
+	// TCP_NOTSENT_LOWAT is expressed; see inbound_buffer.go.
+	CustomSockopt []xrayCustomSockopt `json:"customSockopt"`
 }
 
 type xrayProxyConfig struct {
