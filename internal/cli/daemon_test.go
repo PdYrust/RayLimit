@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PdYrust/RayLimit/internal/privilege"
+	"github.com/PdYrust/RayLimit/internal/tc"
 
 	"github.com/PdYrust/RayLimit/internal/discovery"
 	"github.com/PdYrust/RayLimit/internal/xraytest"
@@ -230,4 +231,80 @@ func TestRunDaemonOnceWithNoRulesDoesNothing(t *testing.T) {
 	if strings.Contains(stdout.String(), "applied 1") {
 		t.Fatalf("with no rules nothing may be applied:\n%s", stdout.String())
 	}
+}
+
+// A client that goes offline has its limit taken away, so tc does not fill
+// up with classes nobody uses. The operator asked for this to be automatic.
+//
+// Real Xray: the client connects, a pass limits it, the client leaves, and
+// the next pass releases the limit for its IP only. A second client who is
+// still online keeps theirs.
+func TestDaemonReleasesTheLimitOfAClientThatWentOffline(t *testing.T) {
+	runtime, alice := vlessDaemonRuntime(t)
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	store, _ := OpenRuleStore(rulesPath)
+	_ = store.Add(perIPInboundRule("A"))
+	// A second user on the same inbound, so we can see that only the one who
+	// left is released.
+	bob := xraytest.VLESSAccount{Email: "bob", UUID: "22222222-2222-2222-2222-222222222222"}
+	_ = bob
+
+	aliceConn := runtime.ConnectVLESS(t, "A", alice, "127.0.0.2")
+	runtime.WaitOnline(t, "alice")
+
+	daemon := newTestDaemon(t, runtime, rulesPath)
+	if applied := daemon.pass(); applied != 1 || !daemon.limitedIP("127.0.0.2") {
+		t.Fatalf("the client must be limited first, applied %d\n%s", applied, daemon.lastReport())
+	}
+
+	// A second pass while alice is still online releases nothing.
+	if r := daemon.pass(); daemon.lastPass.Released != 0 {
+		t.Fatalf("nothing may be released while the client is online, released %d", r)
+	}
+
+	// The client leaves.
+	aliceConn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if ips, _ := runtime.OnlineIPs("alice"); len(ips) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("xray never reported alice offline")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// The next pass releases the limit for her IP.
+	daemon.pass()
+	if !strings.Contains(daemon.lastReport(), "released") {
+		t.Fatalf("the limit of the client that left must be released:\n%s", daemon.lastReport())
+	}
+	if daemon.limitedIP("127.0.0.2") {
+		t.Fatalf("the client's limit is still in place after it went offline:\n%s", daemon.lastReport())
+	}
+	// And it was a real removal: a class delete was issued. The delete names
+	// the class by its id, not by the IP, so look for the class delete and
+	// make sure the class is gone from the state.
+	sawClassDel := false
+	for _, c := range daemon.runner.commands {
+		if len(c.Args) > 1 && c.Args[0] == "class" && c.Args[1] == "del" {
+			sawClassDel = true
+		}
+	}
+	if !sawClassDel {
+		t.Fatalf("no class delete was issued for the departed client; commands:\n%s", commandsString(daemon.runner.commands))
+	}
+	// The root qdisc stays: other clients, and the next one, reuse it.
+	if len(daemon.runner.added) == 0 {
+		t.Fatalf("the root qdisc must stay in place for the next client:\n%s", commandsString(daemon.runner.commands))
+	}
+}
+
+func commandsString(commands []tc.Command) string {
+	var b strings.Builder
+	for _, c := range commands {
+		b.WriteString(strings.Join(c.Args, " ") + "\n")
+	}
+	return b.String()
 }

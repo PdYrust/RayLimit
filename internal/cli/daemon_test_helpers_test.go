@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,12 +34,13 @@ func (s *statefulTCRunner) Run(_ context.Context, command tc.Command) (tc.Result
 	defer s.mu.Unlock()
 	s.commands = append(s.commands, command)
 	// A tc command is "<object> <verb> ...", for example "class replace dev
-	// lo ...". The verb is the second word.
+	// lo ...". The verb is the second word. Added objects are kept; a
+	// delete takes the matching object away, so the state reflects only
+	// what is really there now.
 	verb, subject := tcVerb(command.Args)
 	switch verb {
 	case "add", "replace", "change":
 		s.added = append(s.added, command)
-		_ = subject
 	case "del", "delete":
 		kept := s.added[:0]
 		for _, c := range s.added {
@@ -48,6 +50,7 @@ func (s *statefulTCRunner) Run(_ context.Context, command tc.Command) (tc.Result
 		}
 		s.added = kept
 	}
+	_ = subject
 	return tc.Result{Step: "stub", Command: command, Stdout: "[]"}, nil
 }
 
@@ -59,26 +62,24 @@ func tcVerb(args []string) (verb, subject string) {
 	return args[1], args[0]
 }
 
-// sameObject says two tc commands name the same class or filter, by kind and
-// by every identifier argument they share.
-func sameObject(a, b tc.Command) bool {
-	if len(a.Args) < 3 || len(b.Args) < 3 || a.Args[1] != b.Args[1] {
+// sameObject says a delete command names the object an add created: same
+// kind (class or filter) and the same classid, or the same preference.
+func sameObject(added, del tc.Command) bool {
+	if len(added.Args) < 2 || len(del.Args) < 2 {
 		return false
 	}
-	for _, x := range a.Args {
-		if isHandleOrPref(x) {
-			for _, y := range b.Args {
-				if x == y {
-					return true
-				}
-			}
-		}
+	if added.Args[0] != del.Args[0] {
+		return false
+	}
+	addedRest, delRest := added.Args[2:], del.Args[2:]
+	switch added.Args[0] {
+	case "class":
+		return flagValue(addedRest, "classid") == flagValue(delRest, "classid")
+	case "filter":
+		return flagValue(addedRest, "pref") == flagValue(delRest, "pref") &&
+			flagValue(addedRest, "parent") == flagValue(delRest, "parent")
 	}
 	return false
-}
-
-func isHandleOrPref(s string) bool {
-	return strings.Contains(s, ":") || strings.HasPrefix(s, "pref")
 }
 
 // shaped returns whether a class or filter naming the client IP exists now:
@@ -118,7 +119,7 @@ func newTestDaemonWithTargets(t *testing.T, rulesPath string, targets []discover
 	app.rulesPath = rulesPath
 	runner := &statefulTCRunner{}
 	app.tcRunner = runner
-	app.tcInspector = &stubTCStateInspector{}
+	app.tcInspector = statefulTCInspector{runner: runner}
 	app.privilegeStatus = func() privilege.Status { return privilege.Status{EUID: 0, IsRoot: true} }
 	app.apiDetector = dockerlessAPIDetector()
 	var runtime *xraytest.Runtime
@@ -171,4 +172,85 @@ func runtimeTargetFor(runtime *xraytest.Runtime) discovery.RuntimeTarget {
 			ResolvedConfigPaths: []string{runtime.Config},
 		},
 	}
+}
+
+// snapshot rebuilds the tc state from the commands the runner has seen, the
+// way the kernel would report it: every qdisc, class and filter that was
+// added and not deleted. The planner then sees the limit it made, which is
+// what makes a second pass a no-op and a remove find something to remove.
+func (s *statefulTCRunner) snapshot(device string) tc.Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snap := tc.Snapshot{Device: device}
+	for _, c := range s.added {
+		if len(c.Args) < 2 {
+			continue
+		}
+		verb, subject := tcVerb(c.Args)
+		if verb != "add" && verb != "replace" {
+			continue
+		}
+		args := after(c.Args, subject)
+		if value := flagValue(args, "dev"); value != "" && value != device {
+			continue
+		}
+		switch subject {
+		case "qdisc":
+			snap.QDiscs = append(snap.QDiscs, tc.QDiscState{
+				Kind: flagValue(args, "root"), Handle: flagValue(args, "handle"), Parent: "root",
+			})
+		case "class":
+			snap.Classes = append(snap.Classes, tc.ClassState{
+				Kind:               "htb",
+				ClassID:            flagValue(args, "classid"),
+				Parent:             flagValue(args, "parent"),
+				RateBytesPerSecond: parseRate(flagValue(args, "rate")),
+				CeilBytesPerSecond: parseRate(flagValue(args, "ceil")),
+			})
+		case "filter":
+			snap.Filters = append(snap.Filters, tc.FilterState{
+				Kind:       args[0],
+				Parent:     flagValue(args, "parent"),
+				Protocol:   flagValue(args, "protocol"),
+				Preference: parsePref(flagValue(args, "pref")),
+				FlowID:     flagValue(args, "flowid"),
+			})
+		}
+	}
+	return snap
+}
+
+// statefulTCInspector reads state from the runner, so what was added is seen.
+type statefulTCInspector struct{ runner *statefulTCRunner }
+
+func (i statefulTCInspector) Inspect(_ context.Context, req tc.InspectRequest) (tc.Snapshot, []tc.Result, error) {
+	return i.runner.snapshot(req.Device), nil, nil
+}
+
+func after(args []string, stop string) []string {
+	for i, a := range args {
+		if a == stop {
+			return args[i+1:]
+		}
+	}
+	return args
+}
+
+func flagValue(args []string, name string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func parseRate(s string) int64 {
+	n, _ := strconv.ParseInt(strings.TrimSuffix(s, "bps"), 10, 64)
+	return n
+}
+
+func parsePref(s string) uint32 {
+	n, _ := strconv.ParseUint(s, 10, 32)
+	return uint32(n)
 }

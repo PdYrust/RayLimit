@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PdYrust/RayLimit/internal/discovery"
+	"github.com/PdYrust/RayLimit/internal/policy"
 )
 
 // DefaultDaemonInterval is how often the daemon brings the system in line
@@ -30,6 +33,13 @@ type daemon struct {
 	onPass func()
 
 	lastPass daemonPassReport
+	// limited is, per rule, the set of client IPs the rule has limited. A
+	// client that is no longer online has its limit taken away, so tc does
+	// not fill up with classes nobody uses. It is memory only: after a
+	// restart of the daemon the set is rebuilt from the next pass, and any
+	// limit left from before is harmless, as the client is gone.
+	limited map[string]map[string]struct{}
+	mu      sync.Mutex
 }
 
 // daemonPassReport is what one pass did.
@@ -37,11 +47,13 @@ type daemonPassReport struct {
 	Passed int `json:"passed"`
 	// Applied is rules that changed the system this pass; Kept is rules that
 	// found their limit already in place.
-	Applied int             `json:"applied"`
-	Kept    int             `json:"kept"`
-	Skipped int             `json:"skipped"`
-	Failed  int             `json:"failed"`
-	Rules   []daemonRuleLog `json:"rules"`
+	Applied int `json:"applied"`
+	Kept    int `json:"kept"`
+	// Released is limits taken away from clients that went offline.
+	Released int             `json:"released"`
+	Skipped  int             `json:"skipped"`
+	Failed   int             `json:"failed"`
+	Rules    []daemonRuleLog `json:"rules"`
 	// Runtime is why a runtime was or was not found this pass.
 	Runtime string `json:"runtime,omitempty"`
 }
@@ -55,7 +67,7 @@ type daemonRuleLog struct {
 
 func (r daemonPassReport) String() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "daemon pass: %d applied, %d already in place, %d skipped, %d failed\n", r.Applied, r.Kept, r.Skipped, r.Failed)
+	fmt.Fprintf(&b, "daemon pass: %d applied, %d already in place, %d released, %d skipped, %d failed\n", r.Applied, r.Kept, r.Released, r.Skipped, r.Failed)
 	if r.Runtime != "" {
 		fmt.Fprintf(&b, "  runtime: %s\n", r.Runtime)
 	}
@@ -130,8 +142,15 @@ func (d *daemon) pass() int {
 			entry.Detail = reason
 			report.Skipped++
 		default:
-			detail, applied, changed := d.applyRule(rule, target)
+			detail, applied, changed, online := d.applyRule(rule, target)
 			entry.Detail = detail
+			if released := d.releaseGone(rule, online); released > 0 {
+				report.Released += released
+				if entry.Detail != "" {
+					entry.Detail += "; "
+				}
+				entry.Detail += fmt.Sprintf("%d limit(s) released for clients that went offline", released)
+			}
 			switch {
 			case !applied:
 				entry.Outcome = "failed"
@@ -175,16 +194,16 @@ func (d *daemon) findRuntime() (discovery.RuntimeTarget, string, bool) {
 
 // applyRule runs one rule against the runtime, the way `limit --execute`
 // would. It returns what happened and whether the rule is in force.
-func (d *daemon) applyRule(rule Rule, target discovery.RuntimeTarget) (string, bool, bool) {
+func (d *daemon) applyRule(rule Rule, target discovery.RuntimeTarget) (string, bool, bool, []string) {
 	options, _, err := parseLimitArgsWith(rule.Args, "rule", false)
 	if err != nil {
-		return err.Error(), false, false
+		return err.Error(), false, false, nil
 	}
 	if options.runtime.Name != "" {
 		// A rule may name its runtime; then the found one must be it. This
 		// is the same comparison `limit --name` makes.
 		if target.Identity.Name != options.runtime.Name {
-			return fmt.Sprintf("runtime %q is not the one this pass found", options.runtime.Name), false, false
+			return fmt.Sprintf("runtime %q is not the one this pass found", options.runtime.Name), false, false, nil
 		}
 	}
 	options.execute = true
@@ -196,19 +215,101 @@ func (d *daemon) applyRule(rule Rule, target discovery.RuntimeTarget) (string, b
 
 	ctx := context.Background()
 	if _, err := d.app.sessionRuntimeFor(ctx, target); err != nil {
-		return err.Error(), false, false
+		return err.Error(), false, false, nil
 	}
 	report, execErr := d.app.limitReport(ctx, target, options, nil)
 	if execErr != nil {
-		return execErr.Error(), false, false
+		return execErr.Error(), false, false, nil
 	}
 	if report.ExecutionBlocked {
-		return report.ExecutionNote, false, false
+		return report.ExecutionNote, false, false, nil
 	}
 	// "In force" means the rule had nothing left to do. A pass that found no
 	// client yet planned work and did it; a pass that found the limit
 	// already in place planned none. Both are the rule being kept.
-	return report.ExecutionNote, true, ruleChanged(report)
+	return report.ExecutionNote, true, ruleChanged(report), d.onlineNow(report, options)
+}
+
+// onlineNow returns the client IPs this pass found for the rule. Only the
+// per-IP forms expand to individual clients; a rule for one address is
+// always about that one address, and an --ip all shared baseline has none.
+func (d *daemon) onlineNow(report limitReport, options limitOptions) []string {
+	if options.target.PerIP || options.target.NormalizedIPAggregation() == policy.IPAggregationModePerIP {
+		if report.PerIPExpansion != nil {
+			return report.PerIPExpansion.ClientIPs
+		}
+		return nil
+	}
+	if options.target.IP != "" && options.target.IP != "all" {
+		return []string{options.target.IP}
+	}
+	return nil
+}
+
+// releaseGone takes away the limits a rule gave to clients that are no
+// longer online, and returns how many it released. A client that is still
+// online is remembered; one that was remembered and is gone is released.
+func (d *daemon) releaseGone(rule Rule, online []string) int {
+	d.mu.Lock()
+	if d.limited == nil {
+		d.limited = map[string]map[string]struct{}{}
+	}
+	key := rule.Key()
+	known := d.limited[key]
+	if known == nil {
+		known = map[string]struct{}{}
+		d.limited[key] = known
+	}
+	var gone []string
+	for ip := range known {
+		if !slices.Contains(online, ip) {
+			gone = append(gone, ip)
+		}
+	}
+	for _, ip := range online {
+		known[ip] = struct{}{}
+	}
+	d.mu.Unlock()
+
+	// Nothing to release for a client that was never limited.
+	if len(gone) == 0 {
+		return 0
+	}
+	options, _, err := parseLimitArgsWith(rule.Args, "rule", false)
+	if err != nil {
+		return 0
+	}
+	options.operation = limitOperationRemove
+	options.execute = true
+	options.allowMissingTCState = true
+	options.privilegeProbe = newCachedTCPrivilegeProbe(d.app.tcRunner, d.app.overrides.tcBinary)
+	released := 0
+	for _, ip := range gone {
+		// Remove the limit the way the command would for that one address.
+		removeOptions := options
+		removeOptions.target = limitTargetSelection{IP: ip}
+		target, _, ok := d.findRuntime()
+		if !ok {
+			return released
+		}
+		report, execErr := d.app.limitReport(context.Background(), target, removeOptions, nil)
+		if execErr != nil || report.ExecutionBlocked {
+			// Leave it remembered: the next pass tries again. Saying it was
+			// released when nothing was deleted would hide a limit that is
+			// still there.
+			continue
+		}
+		// Forget it either way. If there was nothing to delete the limit
+		// was already gone, and counting that as a release would inflate the
+		// number; only a real deletion counts.
+		d.mu.Lock()
+		delete(known, ip)
+		d.mu.Unlock()
+		if len(report.Results) > 0 {
+			released++
+		}
+	}
+	return released
 }
 
 // ruleChanged reports whether applying the rule actually issued a change, as
