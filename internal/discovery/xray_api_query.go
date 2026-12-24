@@ -339,14 +339,18 @@ func xrayWireRecordEmailOrBare(value string) string {
 }
 
 // statsUserOnlineGateErr returns the not-enabled error when the fork's
-// StatsUserOnline service is off, or nil.
+// StatsUserOnline service is off, or nil. The hint names both config pieces
+// because on a real Xray the service alone reports nobody: online tracking is
+// a per-level policy setting, and the service is only the fork's extra
+// requirement on top of it.
 func statsUserOnlineGateErr(statsUserOnline *bool, server string) error {
 	if statsUserOnline != nil && !*statsUserOnline {
 		return newXraySessionQueryError(
 			SessionEvidenceIssueStatsUserOnlineNotEnabled,
-			"Xray API endpoint %s returned no online users because the %q service is not enabled; add %q to the Xray config \"api.services\" array and restart Xray to enable live online-user evidence",
+			"Xray API endpoint %s returned no online users because the %q service is not enabled; set %q to true on the policy level your inbound users use, add %q to the Xray config \"api.services\" array, and restart Xray to enable live online-user evidence",
 			server,
 			statsUserOnlineServiceName,
+			"statsUserOnline",
 			statsUserOnlineServiceName,
 		)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/PdYrust/RayLimit/internal/discovery"
@@ -151,4 +152,50 @@ func reportJSON(t *testing.T, report limitReport) string {
 		t.Fatalf("encode report: %v", err)
 	}
 	return string(body)
+}
+
+// A connected, transferring client that Xray does not count as online is the
+// most confusing per_ip outcome there is: the run succeeds, exits 0, and
+// reports no_sessions. That is what vanilla Xray does while
+// policy.statsUserOnline is off. The report must then name the setting, and it
+// must not cry wolf when tracking works and the client is simply gone.
+func TestLiveLimitPerIPNamesThePolicyWhenXrayDoesNotTrackOnlineUsers(t *testing.T) {
+	runtime := xraytest.Start(t, xraytest.Options{StatsUserOnline: false})
+	client := runtime.Connect(t, xraytest.Account{User: "alice", Pass: "pw-a"}, "127.0.0.2")
+	defer client.Close()
+	app, _ := liveLimitApp(t, runtime)
+
+	var stdout, stderr bytes.Buffer
+	if code := app.Run(append([]string{"limit"}, perIPArgs(runtime)...), &stdout, &stderr); code != 0 {
+		t.Fatalf("a per_ip run with no sessions is a successful no-op, got exit %d: %s", code, stderr.String())
+	}
+	text := stdout.String()
+	for _, want := range []string{"no_sessions", "statsUserOnline", "policy"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("with a client connected but untracked, the report must name %q so the operator knows what to turn on; got:\n%s", want, text)
+		}
+	}
+}
+
+// With tracking on and the same client connected, the run expands to the real
+// client IP and the policy hint is absent: the note must not fire when Xray
+// is configured correctly.
+func TestLiveLimitPerIPHintIsSilentWhenTrackingWorks(t *testing.T) {
+	runtime := xraytest.Start(t, xraytest.Options{StatsUserOnline: true})
+	client := runtime.Connect(t, xraytest.Account{User: "alice", Pass: "pw-a"}, "127.0.0.2")
+	defer client.Close()
+	runtime.WaitOnline(t, "alice")
+	app, _ := liveLimitApp(t, runtime)
+
+	var stdout, stderr bytes.Buffer
+	if code := app.Run(append([]string{"limit"}, perIPArgs(runtime)...), &stdout, &stderr); code != 0 {
+		t.Fatalf("limit exited %d: %s", code, stderr.String())
+	}
+	text := stdout.String()
+	if !strings.Contains(text, "127.0.0.2") {
+		t.Fatalf("expected the run to expand to the connected client's IP, got:\n%s", text)
+	}
+	if strings.Contains(text, "statsUserOnline") {
+		t.Fatalf("the policy hint must not appear when tracking works:\n%s", text)
+	}
 }

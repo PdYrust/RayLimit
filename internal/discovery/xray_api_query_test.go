@@ -176,8 +176,14 @@ func TestQueryXraySessionsReportsStatsUserOnlineNotEnabledOnEmptyUsers(t *testin
 	if !ok || code != SessionEvidenceIssueStatsUserOnlineNotEnabled {
 		t.Fatalf("expected stats-user-online-not-enabled query error, got code=%q ok=%v err=%v", code, ok, err)
 	}
-	if !strings.Contains(err.Error(), "StatsUserOnline") || !strings.Contains(err.Error(), "api.services") {
-		t.Fatalf("expected actionable message naming the service and config key, got %q", err.Error())
+	// The hint must name BOTH config pieces. Adding the service alone changes
+	// nothing on a real Xray: online tracking is a policy setting, the service
+	// is only the fork's extra requirement. Measured, not assumed.
+	msg := err.Error()
+	for _, want := range []string{"StatsUserOnline", "api.services", "statsUserOnline", "policy"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected actionable message naming the service, its config key, and the policy setting, missing %q in %q", want, msg)
+		}
 	}
 }
 

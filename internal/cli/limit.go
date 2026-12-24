@@ -1045,7 +1045,11 @@ func limitPerIPExpansionNote(operation limitOperation, result discovery.SessionE
 			len(clientIPs),
 		)
 	case discovery.SessionEvidenceStateNoSessions:
-		return "no live client IPs are currently visible through Xray-backed session evidence for the selected runtime"
+		// Xray reports no online users both when nobody is connected and when
+		// it does not track online users at all (policy statsUserOnline off).
+		// Nothing in its API tells the two apart, so the note states the
+		// condition under which the setting is the cause instead of guessing.
+		return "no live client IPs are currently visible through Xray-backed session evidence for the selected runtime; if clients are connected right now, Xray is not tracking online users: set \"statsUserOnline\" to true on the policy level your inbound users use and restart Xray"
 	default:
 		if summary := strings.TrimSpace(result.IssueSummary()); summary != "" {
 			return "per_ip expansion could not build concrete client IP work from current live session evidence; " + summary

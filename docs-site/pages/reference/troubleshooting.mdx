@@ -59,7 +59,7 @@ The Sanaei fork additionally requires the `StatsUserOnline` service in the `api.
 }
 ```
 
-That gate applies only to runtimes detected as the Sanaei fork; vanilla Xray is unaffected.
+That gate applies only to runtimes detected as the Sanaei fork. Vanilla Xray reports no error for a missing `statsUserOnline` policy: the run succeeds and reports `no_sessions`, with a note naming the policy setting to check when clients are connected. It is the same setting either way, so if the note or the error mentions it, the config snippet above is the fix.
 
 Two Xray behaviours are worth knowing when a result looks surprising:
 

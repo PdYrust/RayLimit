@@ -2027,3 +2027,28 @@ func TestRunLimitPerIPFlagRequiresInbound(t *testing.T) {
 		t.Fatalf("--per-ip without --inbound must be rejected, got exit %d: %q", exitCode, stderr.String())
 	}
 }
+
+// A per_ip run against vanilla Xray reports no_sessions both when nobody is
+// connected and when Xray is not tracking online users at all (policy
+// statsUserOnline off). The first is the operator's business; the second is a
+// configuration gap that the old note hid behind "no live client IPs are
+// currently visible", which reads as "nobody is connected". With a client
+// actively transferring, that sent operators looking in the wrong place.
+// The note cannot tell the two apart from the outside, so it must say when to
+// suspect the policy instead of guessing.
+func TestLimitPerIPExpansionNoteTellsWhereNoSessionsComesFrom(t *testing.T) {
+	// An empty result with no issues is the no_sessions state.
+	result := discovery.SessionEvidenceResult{Provider: "xray_api"}
+	if result.State() != discovery.SessionEvidenceStateNoSessions {
+		t.Fatalf("fixture must be the no_sessions state, got %q", result.State())
+	}
+	note := limitPerIPExpansionNote(limitOperationApply, result, nil)
+	for _, want := range []string{"statsUserOnline", "policy"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("the no_sessions note must tell the operator which policy setting enables online tracking, missing %q in %q", want, note)
+		}
+	}
+	if !strings.Contains(note, "if clients are connected") {
+		t.Fatalf("the note must be conditional: an empty runtime is also a valid no_sessions, got %q", note)
+	}
+}
