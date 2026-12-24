@@ -324,6 +324,7 @@ func (a App) runWithContext(ctx context.Context, args []string, stdout, stderr i
 func (a App) commands() []command {
 	return []command{
 		a.newLimitCommand(),
+		a.newDaemonCommand(),
 		a.newDiscoverCommand(),
 		a.newInspectCommand(),
 		newVersionCommand(),
