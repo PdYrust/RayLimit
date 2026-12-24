@@ -175,6 +175,34 @@ Your server reaches the origin fast; the client is on a slow mobile link. Xray p
 - `Inbound "<tag>" has no cap on queued data ...` followed by a `streamSettings` snippet. The inbound has no cap, and the snippet is the one that works.
 - `Whether inbound "<tag>" caps queued data could not be checked: <reason>`. RayLimit could not read the config, or found no inbound with that tag, and does not guess.
 
+### Upload Needs The Outbound Too
+
+Download leaves Xray on the inbound's own socket, so the inbound's cap is enough. Upload is different: the data comes in on the inbound and leaves Xray on an **outbound** socket, where the inbound's option never reaches. Measured on a real Xray, an upload with the cap on the inbound alone still holds 2.5 MB toward the origin.
+
+So for `--direction upload` the `Buffer` section also reads the outbounds. The upload is bounded only when the inbound **and every outbound** carry the cap. If one does not, the report names it and prints a second snippet:
+
+```
+Upload through inbound "in-1m" has no cap on queued data: ...
+Upload leaves Xray through an outbound, and "direct" carries no cap either. Add this to it, then restart Xray:
+  {"sockopt":{...}}
+```
+
+Put that snippet on the named outbound, inside its own `streamSettings.sockopt`:
+
+```json
+"outbounds": [
+  {
+    "tag": "direct",
+    "protocol": "freedom",
+    "streamSettings": {
+      "sockopt": {
+        "customSockopt": [{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]
+      }
+    }
+  }
+]
+```
+
 ### Adding The Cap
 
 Put the printed snippet on that inbound in the Xray config, next to its other `streamSettings`, then restart Xray:

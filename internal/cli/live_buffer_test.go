@@ -40,7 +40,7 @@ func TestLiveLimitInboundBufferAdviceFromARealConfig(t *testing.T) {
 		{"socks-in", discovery.InboundBufferCapped},
 		{"socks-b", discovery.InboundBufferUncapped},
 	} {
-		advice, err := discovery.NewInboundBufferAdviser().Advise(context.Background(), target, tc.tag)
+		advice, err := discovery.NewInboundBufferAdviser().Advise(context.Background(), target, tc.tag, discovery.BufferDirectionDownload)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.tag, err)
 		}
@@ -79,5 +79,40 @@ func TestLiveLimitInboundBufferTextFromARealConfig(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("the text report must contain %q:\n%s", want, text)
 		}
+	}
+}
+
+// Upload, end to end against a real config. The inbound caps queued data and
+// the outbound does not, and the limit is for upload: the report must not
+// call it capped. On a real Xray that config still holds 2.5 MB toward the
+// origin during a stalled upload (see internal/xraytest), so "capped" here
+// would be the one wrong answer that costs the operator traffic.
+func TestLiveLimitUploadBufferAdviceNamesTheUncappedOutbound(t *testing.T) {
+	const cap = `{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]}`
+	runtime := xraytest.Start(t, xraytest.Options{StatsUserOnline: true, Sockopt: []byte(cap)})
+	app := newAppWithOverrides(cliOverrides{xrayBinary: runtime.Binary})
+	app.discovery = discovery.NewService(discovery.NewHostProvider())
+	app.tcRunner = &quietTCRunner{}
+
+	var stdout, stderr bytes.Buffer
+	code := app.Run([]string{"limit", "--pid", itoa(runtime.PID), "--inbound", "socks-in", "--device", "lo", "--direction", "upload", "--rate", "1048576"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, stderr.String())
+	}
+	text := stdout.String()
+	if strings.Contains(text, "caps queued data") && !strings.Contains(text, "Upload through inbound") && !strings.Contains(text, "could not be checked") {
+		t.Fatalf("an upload whose outbound carries no cap must not be reported as capped:\n%s", text)
+	}
+	// The harness outbound is tagged "direct"; it must be named.
+	if !strings.Contains(text, `"direct"`) || !strings.Contains(text, discovery.OutboundBufferSnippet) {
+		t.Fatalf("the report must name the uncapped outbound and show its snippet:\n%s", text)
+	}
+	// And the same inbound, for download, is capped: the direction decides.
+	stdout.Reset()
+	if code := app.Run([]string{"limit", "--pid", itoa(runtime.PID), "--inbound", "socks-in", "--device", "lo", "--direction", "download", "--rate", "1048576"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("download: exit %d\n%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `Inbound "socks-in" caps queued data at 32768 bytes`) {
+		t.Fatalf("download through the capped inbound must be reported as capped:\n%s", stdout.String())
 	}
 }

@@ -62,7 +62,7 @@ type inboundMarkSelectorDeriver interface {
 // inboundBufferAdviser reports whether one inbound caps the data queued for a
 // slow client. It is injectable so tests never read a real Xray config.
 type inboundBufferAdviser interface {
-	Advise(ctx context.Context, target discovery.RuntimeTarget, inboundTag string) (discovery.InboundBufferAdvice, error)
+	Advise(ctx context.Context, target discovery.RuntimeTarget, inboundTag string, direction discovery.BufferDirection) (discovery.InboundBufferAdvice, error)
 }
 
 type outboundMarkSelectorDeriver interface {

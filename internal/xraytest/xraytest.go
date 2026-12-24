@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,6 +145,10 @@ type Options struct {
 	// are independent, which is what lets one Xray give each inbound its own
 	// TCP buffer. It replaces any SocketMark stream settings on that inbound.
 	Sockopt json.RawMessage
+	// OutboundSockopt sets streamSettings.sockopt on the freedom outbound, as
+	// raw JSON. Upload leaves Xray on that socket, so a queued-data cap for
+	// upload has to sit here; one on the inbound does not reach it.
+	OutboundSockopt json.RawMessage
 	// vlessInbounds is set by StartVLESS and adds VLESS inbounds to the
 	// server config. It is unexported because a caller should use StartVLESS.
 	vlessInbounds []VLESSInbound
@@ -207,6 +212,9 @@ func Start(t *testing.T, opts Options) *Runtime {
 	}}
 	if len(stream) != 0 {
 		direct["streamSettings"] = stream
+	}
+	if len(opts.OutboundSockopt) != 0 {
+		direct["streamSettings"] = map[string]any{"sockopt": opts.OutboundSockopt}
 	}
 	socksInbound := map[string]any{
 		"tag":      "socks-in",
@@ -338,10 +346,34 @@ func Start(t *testing.T, opts Options) *Runtime {
 	go func() { runtime.done <- cmd.Wait() }()
 	t.Cleanup(runtime.Close)
 
-	if err := waitReachable(runtime.APIAddr, 10*time.Second); err != nil {
-		t.Fatalf("xray did not start listening on %s: %v\nstderr:\n%s", runtime.APIAddr, err, runtime.stderr())
+	// Xray opens its listeners one at a time, so the API being up says
+	// nothing about the SOCKS inbound. Wait for every listener the runtime
+	// exposes; under a full parallel test run the SOCKS one can otherwise
+	// still be closed when the first client dials.
+	listeners := []string{runtime.APIAddr, runtime.SocksAddr}
+	if runtime.SocksAddrB != "" {
+		listeners = append(listeners, runtime.SocksAddrB)
+	}
+	for _, tag := range sortedVLESSKeys(vlessAddr) {
+		listeners = append(listeners, vlessAddr[tag])
+	}
+	for _, addr := range listeners {
+		if err := waitReachable(addr, 10*time.Second); err != nil {
+			t.Fatalf("xray did not start listening on %s: %v\nstderr:\n%s", addr, err, runtime.stderr())
+		}
 	}
 	return runtime
+}
+
+// sortedVLESSKeys returns the tags in a stable order, so the listeners are
+// waited for deterministically.
+func sortedVLESSKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Restart stops the Xray process and starts a new one from the same config
@@ -446,12 +478,30 @@ func (r *Runtime) API(args ...string) (string, error) {
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			return "", fmt.Errorf("xray %s: %w: %s", joinArgs(full), err, strings.TrimSpace(string(exit.Stderr)))
+			// "failed to dial" from the xray CLI means the API was not
+			// there when the command ran. Say whether the process is still
+			// alive, and what it last printed, so a death during a test is
+			// reported as that and not as a flaky query.
+			detail := strings.TrimSpace(string(exit.Stderr))
+			if strings.Contains(detail, "failed to dial") {
+				select {
+				case werr := <-r.done:
+					if werr == nil {
+						werr = errXrayExited
+					}
+					r.done <- werr
+					return "", fmt.Errorf("xray %s: the runtime exited before the query (%v); its last output:\n%s", joinArgs(full), werr, strings.TrimSpace(r.stderr()))
+				default:
+				}
+			}
+			return "", fmt.Errorf("xray %s: %w: %s", joinArgs(full), err, detail)
 		}
 		return "", fmt.Errorf("xray %s: %w", joinArgs(full), err)
 	}
 	return string(stdout), nil
 }
+
+var errXrayExited = errors.New("xray exited")
 
 // Client is a live proxied stream through the SOCKS inbound. Xray reports
 // its source address as an online IP for the account while it stays open.

@@ -26,16 +26,44 @@ import (
 type InboundBufferAdvice struct {
 	// Tag is the inbound the advice is about.
 	Tag string `json:"tag"`
-	// State is one of InboundBufferCapped, InboundBufferUncapped,
-	// InboundBufferUnknown or InboundBufferNotInspected.
+	// Direction the limit is for. Download leaves Xray on the inbound's own
+	// socket; upload leaves on the outbound's, so for upload both have to
+	// carry a cap.
+	Direction BufferDirection `json:"direction"`
+	// State is one of InboundBufferCapped, InboundBufferUncapped or
+	// InboundBufferNotInspected.
 	State InboundBufferState `json:"state"`
-	// NotsentLowat is the cap in force when State is InboundBufferCapped.
+	// NotsentLowat is the cap in force on the inbound when State is
+	// InboundBufferCapped.
 	NotsentLowat int64 `json:"notsent_lowat,omitempty"`
 	// Reason explains the state.
 	Reason string `json:"reason,omitempty"`
-	// Snippet is the streamSettings JSON that adds the cap, when the inbound
-	// has none that is in force.
+	// Snippet is the streamSettings JSON that adds the cap to the inbound,
+	// when it has none that is in force.
 	Snippet string `json:"snippet,omitempty"`
+	// OutboundTag names an outbound that carries no cap, for upload.
+	OutboundTag string `json:"outbound_tag,omitempty"`
+	// OutboundSnippet is the streamSettings JSON that adds the cap to that
+	// outbound.
+	OutboundSnippet string `json:"outbound_snippet,omitempty"`
+}
+
+// BufferDirection is the direction a queued-data cap is asked about. It
+// mirrors tc.Direction without importing it: tc imports this package.
+type BufferDirection string
+
+const (
+	// BufferDirectionDownload is server to client: the capped socket is the
+	// inbound's.
+	BufferDirectionDownload BufferDirection = "download"
+	// BufferDirectionUpload is client to server: the data leaves on an
+	// outbound socket, so a cap on the inbound alone does not bound it.
+	BufferDirectionUpload BufferDirection = "upload"
+)
+
+// Valid reports whether the direction is one RayLimit knows.
+func (d BufferDirection) Valid() bool {
+	return d == BufferDirectionDownload || d == BufferDirectionUpload
 }
 
 // InboundBufferState is what was observed about one inbound's queued-data cap.
@@ -65,6 +93,11 @@ const RecommendedNotsentLowat int64 = 32768
 // names such as "IPPROTO_TCP" as a correct config and then silently never
 // applies the option, so a readable but wrong snippet is worse than none.
 const InboundBufferSnippet = `{"sockopt":{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]}}`
+
+// OutboundBufferSnippet is the streamSettings JSON that caps queued data on
+// an outbound. It is the same option: what differs is only which object it
+// sits on.
+const OutboundBufferSnippet = InboundBufferSnippet
 
 // xrayCustomSockopt is one entry of sockopt.customSockopt as Xray defines it.
 // The fields are strings on the wire even when numeric.
@@ -113,6 +146,32 @@ func inboundNotsentLowat(inbound xrayInboundEntry) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// outboundNotsentLowat reads the cap in force on one outbound entry.
+func outboundNotsentLowat(outbound xrayOutboundEntry) (int64, bool) {
+	if outbound.StreamSettings == nil || outbound.StreamSettings.SocketSettings == nil {
+		return 0, false
+	}
+	for _, entry := range outbound.StreamSettings.SocketSettings.CustomSockopt {
+		if value, ok := isInboundNotsentLowat(entry); ok {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+// uncappedOutbound returns the first outbound that carries no cap in force,
+// so upload advice can name it. An outbound that delegates through
+// proxySettings would need its own chain followed; it is reported as
+// uncapped, which errs on the side of warning.
+func uncappedOutbound(outbounds []xrayOutboundEntry) (xrayOutboundEntry, bool) {
+	for _, outbound := range outbounds {
+		if _, capped := outboundNotsentLowat(outbound); !capped {
+			return outbound, true
+		}
+	}
+	return xrayOutboundEntry{}, false
 }
 
 // bufferAdviceForInbound builds the advice for one parsed inbound. A nil
@@ -170,15 +229,27 @@ type inboundBufferState struct {
 	notsentLowat      int64
 	hadConfigIssues   bool
 	issuePaths        []string
+	// sawOutbounds is set once any outbound was read; uncappedOutbound is
+	// the first one that carries no cap in force.
+	sawOutbounds     bool
+	uncappedOutbound *xrayOutboundEntry
 }
 
-// Advise returns the buffer advice for one inbound tag of the runtime.
-func (d InboundBufferAdviser) Advise(ctx context.Context, target RuntimeTarget, inboundTag string) (InboundBufferAdvice, error) {
+// Advise returns the buffer advice for one inbound tag of the runtime, for
+// the given direction.
+//
+// For download the inbound's own cap is what bounds the queue. For upload
+// the data leaves Xray on an outbound socket, so every outbound has to carry
+// a cap too; one without it is enough to leave the upload unbounded.
+func (d InboundBufferAdviser) Advise(ctx context.Context, target RuntimeTarget, inboundTag string, direction BufferDirection) (InboundBufferAdvice, error) {
 	d = d.withDefaults()
 
 	tag := strings.TrimSpace(inboundTag)
 	if tag == "" {
 		return InboundBufferAdvice{}, errors.New("inbound tag is required")
+	}
+	if !direction.Valid() {
+		return InboundBufferAdvice{}, fmt.Errorf("unknown buffer direction %q", direction)
 	}
 	if err := ctx.Err(); err != nil {
 		return InboundBufferAdvice{}, err
@@ -187,9 +258,10 @@ func (d InboundBufferAdviser) Advise(ctx context.Context, target RuntimeTarget, 
 	configPaths := uniqueConfigPaths(inspectionConfigPaths(target))
 	if len(configPaths) == 0 {
 		return InboundBufferAdvice{
-			Tag:    tag,
-			State:  InboundBufferNotInspected,
-			Reason: "no Xray config path is known for this runtime, so its sockopt could not be read",
+			Tag:       tag,
+			Direction: direction,
+			State:     InboundBufferNotInspected,
+			Reason:    "no Xray config path is known for this runtime, so its sockopt could not be read",
 		}, nil
 	}
 
@@ -202,7 +274,7 @@ func (d InboundBufferAdviser) Advise(ctx context.Context, target RuntimeTarget, 
 			return InboundBufferAdvice{}, err
 		}
 	}
-	return d.buildAdvice(tag, state), nil
+	return d.buildAdvice(tag, direction, state), nil
 }
 
 func (d InboundBufferAdviser) withDefaults() InboundBufferAdviser {
@@ -283,41 +355,86 @@ func (d InboundBufferAdviser) inspectFile(ctx context.Context, filePath string, 
 			state.notsentLowat = value
 		}
 	}
+	if len(document.Outbounds) != 0 {
+		state.sawOutbounds = true
+		if outbound, uncapped := uncappedOutbound(document.Outbounds); uncapped && state.uncappedOutbound == nil {
+			state.uncappedOutbound = &outbound
+		}
+	}
 	return nil
 }
 
 // buildAdvice turns the config walk into advice. A cap that was read wins;
 // otherwise the inbound is uncapped only if the config was read cleanly and
-// the tag was found there.
-func (d InboundBufferAdviser) buildAdvice(tag string, state inboundBufferState) InboundBufferAdvice {
+// the tag was found there. For upload the outbounds have to be capped too.
+func (d InboundBufferAdviser) buildAdvice(tag string, direction BufferDirection, state inboundBufferState) InboundBufferAdvice {
 	switch {
 	case state.foundCap:
-		return InboundBufferAdvice{
-			Tag:          tag,
-			State:        InboundBufferCapped,
-			NotsentLowat: state.notsentLowat,
-			Reason:       "streamSettings.sockopt.customSockopt carries TCP_NOTSENT_LOWAT",
+		if direction == BufferDirectionDownload {
+			return InboundBufferAdvice{
+				Tag:          tag,
+				Direction:    direction,
+				State:        InboundBufferCapped,
+				NotsentLowat: state.notsentLowat,
+				Reason:       "streamSettings.sockopt.customSockopt carries TCP_NOTSENT_LOWAT",
+			}
+		}
+		// Upload: the inbound is capped; now the outbounds decide.
+		switch {
+		case !state.sawOutbounds:
+			return InboundBufferAdvice{
+				Tag:       tag,
+				Direction: direction,
+				State:     InboundBufferNotInspected,
+				Reason:    "the inbound caps queued data, but the Xray config defines no outbound, so where an upload leaves Xray could not be read",
+			}
+		case state.uncappedOutbound != nil:
+			outbound := *state.uncappedOutbound
+			return InboundBufferAdvice{
+				Tag:             tag,
+				Direction:       direction,
+				State:           InboundBufferUncapped,
+				Reason:          "the inbound caps queued data, but upload leaves Xray on an outbound socket, and one carries no TCP_NOTSENT_LOWAT: the data Xray takes from the client toward a slow origin is unbounded",
+				OutboundTag:     strings.TrimSpace(outbound.Tag),
+				OutboundSnippet: OutboundBufferSnippet,
+			}
+		default:
+			return InboundBufferAdvice{
+				Tag:       tag,
+				Direction: direction,
+				State:     InboundBufferCapped,
+				Reason:    "streamSettings.sockopt.customSockopt carries TCP_NOTSENT_LOWAT on the inbound and on every outbound",
+			}
 		}
 	case state.foundMatchingTag && !state.hadConfigIssues:
-		return InboundBufferAdvice{
-			Tag:     tag,
-			State:   InboundBufferUncapped,
-			Reason:  "streamSettings.sockopt has no TCP_NOTSENT_LOWAT in force; data pulled from the origin for a slow client is unbounded",
-			Snippet: InboundBufferSnippet,
+		advice := InboundBufferAdvice{
+			Tag:       tag,
+			Direction: direction,
+			State:     InboundBufferUncapped,
+			Reason:    "streamSettings.sockopt has no TCP_NOTSENT_LOWAT in force; data pulled from the origin for a slow client is unbounded",
+			Snippet:   InboundBufferSnippet,
 		}
+		if direction == BufferDirectionUpload && state.uncappedOutbound != nil {
+			advice.Reason = "the inbound has no TCP_NOTSENT_LOWAT in force, and neither has outbound " + strings.TrimSpace(state.uncappedOutbound.Tag) + ": the data Xray takes from the client toward a slow origin is unbounded"
+			advice.OutboundTag = strings.TrimSpace(state.uncappedOutbound.Tag)
+			advice.OutboundSnippet = OutboundBufferSnippet
+		}
+		return advice
 	case state.foundMatchingTag:
 		// The tag was seen in one file but another could not be read, so a
 		// cap there cannot be ruled out. Saying uncapped would be a guess.
 		return InboundBufferAdvice{
-			Tag:    tag,
-			State:  InboundBufferNotInspected,
-			Reason: fmt.Sprintf("the Xray config could not be read completely (%s), so whether inbound %q caps queued data is unknown", summarizeAPICapabilityPaths(state.issuePaths), tag),
+			Tag:       tag,
+			Direction: direction,
+			State:     InboundBufferNotInspected,
+			Reason:    fmt.Sprintf("the Xray config could not be read completely (%s), so whether inbound %q caps queued data is unknown", summarizeAPICapabilityPaths(state.issuePaths), tag),
 		}
 	default:
 		return InboundBufferAdvice{
-			Tag:    tag,
-			State:  InboundBufferNotInspected,
-			Reason: fmt.Sprintf("no readable Xray config defines an inbound with tag %q", tag),
+			Tag:       tag,
+			Direction: direction,
+			State:     InboundBufferNotInspected,
+			Reason:    fmt.Sprintf("no readable Xray config defines an inbound with tag %q", tag),
 		}
 	}
 }

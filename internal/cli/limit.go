@@ -594,7 +594,7 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 	// so it is reported whether or not the limit succeeded: the loss that
 	// follows a slow client does not depend on this run's exit code.
 	if options.target.Inbound != "" {
-		report.InboundBuffer = a.inboundBufferAdvice(ctx, selectedTargets[0], options.target.Inbound)
+		report.InboundBuffer = a.inboundBufferAdvice(ctx, selectedTargets[0], options.target.Inbound, bufferDirection(options.direction))
 	}
 	if err := writeLimitReport(streams.stdout, options.format, report); err != nil {
 		fields := append(report.logFields(), errorLogField(err))
@@ -1845,22 +1845,33 @@ func (a App) nftablesInspector() nftablesStateInspector {
 // inboundBufferAdvice asks about one inbound and turns any failure into
 // "not inspected" with the reason. The advice must never change the outcome
 // of the limit itself.
-func (a App) inboundBufferAdvice(ctx context.Context, target discovery.RuntimeTarget, inboundTag string) *discovery.InboundBufferAdvice {
+func (a App) inboundBufferAdvice(ctx context.Context, target discovery.RuntimeTarget, inboundTag string, direction discovery.BufferDirection) *discovery.InboundBufferAdvice {
 	var adviser inboundBufferAdviser
 	if a.inboundBuffer != nil {
 		adviser = a.inboundBuffer
 	} else {
 		adviser = discovery.NewInboundBufferAdviser()
 	}
-	advice, err := adviser.Advise(ctx, target, inboundTag)
+	advice, err := adviser.Advise(ctx, target, inboundTag, direction)
 	if err != nil {
 		return &discovery.InboundBufferAdvice{
-			Tag:    inboundTag,
-			State:  discovery.InboundBufferNotInspected,
-			Reason: fmt.Sprintf("the inbound's queued-data cap could not be checked: %v", err),
+			Tag:       inboundTag,
+			Direction: direction,
+			State:     discovery.InboundBufferNotInspected,
+			Reason:    fmt.Sprintf("the inbound's queued-data cap could not be checked: %v", err),
 		}
 	}
 	return &advice
+}
+
+// bufferDirection maps a limit direction onto the direction a queued-data
+// cap is asked about. Only upload and download can be shaped, so anything
+// else is treated as download, the direction the inbound's own socket bounds.
+func bufferDirection(direction tc.Direction) discovery.BufferDirection {
+	if direction == tc.DirectionUpload {
+		return discovery.BufferDirectionUpload
+	}
+	return discovery.BufferDirectionDownload
 }
 
 func (a App) inboundSelectorDeriver() inboundMarkSelectorDeriver {
@@ -2453,24 +2464,46 @@ func writeLimitText(w io.Writer, report limitReport) {
 }
 
 // writeInboundBufferText reports whether the limited inbound caps the data
-// Xray queues for a slow client. The server reaches the origin fast and the
+// Xray queues for a slow peer. The server reaches the other side fast and the
 // client is slow, so without a cap Xray holds megabytes the client has not
 // received, and that traffic is lost when the client drops. The cap is one
 // sockopt on the inbound, and RayLimit shows it rather than writing it: a
 // panel rebuilds the Xray config and would drop the change.
+//
+// For upload the data leaves Xray on an outbound socket, so the inbound's cap
+// is not enough: the outbound has to carry one too.
 func writeInboundBufferText(w io.Writer, advice *discovery.InboundBufferAdvice) {
 	if advice == nil {
 		return
 	}
 	writeTextSectionHeading(w, "Buffer")
+	upload := advice.Direction == discovery.BufferDirectionUpload
 	switch advice.State {
 	case discovery.InboundBufferCapped:
+		if upload {
+			_, _ = fmt.Fprintf(w, "Inbound %q caps queued data for upload on the inbound and on every outbound (TCP_NOTSENT_LOWAT).\n", advice.Tag)
+			return
+		}
 		_, _ = fmt.Fprintf(w, "Inbound %q caps queued data at %d bytes (TCP_NOTSENT_LOWAT).\n", advice.Tag, advice.NotsentLowat)
 	case discovery.InboundBufferUncapped:
+		if upload {
+			_, _ = fmt.Fprintf(w, "Upload through inbound %q has no cap on queued data: the traffic Xray takes from a client toward a slow origin is unbounded, and is lost when that client drops.\n", advice.Tag)
+			if advice.Snippet != "" {
+				_, _ = fmt.Fprintf(w, "Add this to that inbound in the Xray config, next to its other settings:\n  %s\n", advice.Snippet)
+			}
+			if advice.OutboundTag != "" {
+				_, _ = fmt.Fprintf(w, "Upload leaves Xray through an outbound, and %q carries no cap either. Add this to it, then restart Xray:\n  %s\n", advice.OutboundTag, advice.OutboundSnippet)
+			}
+			return
+		}
 		_, _ = fmt.Fprintf(w, "Inbound %q has no cap on queued data: the traffic Xray pulls from the origin for a slow client is unbounded, and is lost when that client drops.\n", advice.Tag)
 		_, _ = io.WriteString(w, "Add this to that inbound in the Xray config, then restart Xray (it belongs next to the inbound's other settings):\n")
 		_, _ = fmt.Fprintf(w, "  %s\n", advice.Snippet)
 	default:
+		if upload {
+			_, _ = fmt.Fprintf(w, "Whether upload through inbound %q caps queued data could not be checked: %s\n", advice.Tag, advice.Reason)
+			return
+		}
 		_, _ = fmt.Fprintf(w, "Whether inbound %q caps queued data could not be checked: %s\n", advice.Tag, advice.Reason)
 	}
 }

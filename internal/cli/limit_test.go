@@ -2062,8 +2062,8 @@ type stubInboundBufferAdviser struct {
 	targets []discovery.RuntimeTarget
 }
 
-func (s *stubInboundBufferAdviser) Advise(_ context.Context, target discovery.RuntimeTarget, inboundTag string) (discovery.InboundBufferAdvice, error) {
-	s.asked = append(s.asked, inboundTag)
+func (s *stubInboundBufferAdviser) Advise(_ context.Context, target discovery.RuntimeTarget, inboundTag string, direction discovery.BufferDirection) (discovery.InboundBufferAdvice, error) {
+	s.asked = append(s.asked, inboundTag+"/"+string(direction))
 	s.targets = append(s.targets, target)
 	return s.advice, s.err
 }
@@ -2115,8 +2115,14 @@ func TestRunLimitInboundReportsTheBufferAdvice(t *testing.T) {
 				t.Fatalf("the report must carry the buffer advice: %#v", report.InboundBuffer)
 			}
 			adviser := app.inboundBuffer.(*stubInboundBufferAdviser)
-			if !slices.Equal(adviser.asked, []string{"A"}) {
-				t.Fatalf("the adviser must be asked about the limited inbound once, got %q", adviser.asked)
+			// The direction the limit is for is passed through: download by
+			// default, upload when --direction upload.
+			want := "A/download"
+			if slices.Contains(tc.args, "upload") {
+				want = "A/upload"
+			}
+			if !slices.Equal(adviser.asked, []string{want}) {
+				t.Fatalf("the adviser must be asked about the limited inbound, for the limit's direction, once; got %q", adviser.asked)
 			}
 		})
 	}
@@ -2198,5 +2204,49 @@ func TestLimitTextReportsTheBufferAdvice(t *testing.T) {
 	unknown := run(discovery.InboundBufferAdvice{Tag: "A", State: discovery.InboundBufferNotInspected, Reason: "the config is inside a container"})
 	if !strings.Contains(unknown, "could not be checked") || !strings.Contains(unknown, "inside a container") || strings.Contains(unknown, "customSockopt") {
 		t.Fatalf("an uninspectable inbound must say so and why, with no snippet:\n%s", unknown)
+	}
+}
+
+// Upload is bounded only when the outbound carries the cap too. A report that
+// said "caps queued data" because the inbound has one would send the operator
+// away with an unbounded upload. The text must say which side is missing and
+// show the snippet for that side, and must not ask for an inbound cap the
+// inbound already has.
+func TestLimitTextUploadAdviceNamesTheOutbound(t *testing.T) {
+	run := func(advice discovery.InboundBufferAdvice) string {
+		app, _ := inboundLimitApp()
+		app.sessionEvidence = &stubSessionEvidenceProvider{}
+		app.inboundBuffer = &stubInboundBufferAdviser{advice: advice}
+		var stdout, stderr bytes.Buffer
+		if code := app.Run([]string{"limit", "--pid", "4242", "--inbound", "A", "--device", "eth0", "--direction", "upload", "--rate", "1048576"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit %d\n%s", code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	// Inbound capped, outbound not: the upload is unbounded.
+	half := run(discovery.InboundBufferAdvice{
+		Tag: "A", Direction: discovery.BufferDirectionUpload, State: discovery.InboundBufferUncapped,
+		OutboundTag: "direct", OutboundSnippet: discovery.OutboundBufferSnippet,
+	})
+	for _, want := range []string{"upload", "outbound", `"direct"`, discovery.OutboundBufferSnippet} {
+		if !strings.Contains(half, want) {
+			t.Fatalf("the upload advice must contain %q:\n%s", want, half)
+		}
+	}
+	if strings.Contains(half, "Inbound \"A\" caps queued data") {
+		t.Fatalf("an upload with an uncapped outbound must not be reported as capped:\n%s", half)
+	}
+
+	// Both capped.
+	both := run(discovery.InboundBufferAdvice{Tag: "A", Direction: discovery.BufferDirectionUpload, State: discovery.InboundBufferCapped})
+	if !strings.Contains(both, "upload") || strings.Contains(both, "customSockopt") {
+		t.Fatalf("a bounded upload is confirmed in one line, with no snippet:\n%s", both)
+	}
+
+	// Download is not affected by the outbound and must not mention it.
+	download := run(discovery.InboundBufferAdvice{Tag: "A", Direction: discovery.BufferDirectionDownload, State: discovery.InboundBufferCapped, NotsentLowat: 32768})
+	if strings.Contains(download, "outbound") {
+		t.Fatalf("download advice must not talk about outbounds:\n%s", download)
 	}
 }

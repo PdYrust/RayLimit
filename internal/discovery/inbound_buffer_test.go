@@ -150,21 +150,21 @@ func TestInboundBufferAdviserReadsTheRuntimeConfig(t *testing.T) {
 	adviser := NewInboundBufferAdviser()
 	ctx := context.Background()
 
-	advice, err := adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "single.json")), "in-10m")
+	advice, err := adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "single.json")), "in-10m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferCapped || advice.NotsentLowat != 32768 {
 		t.Fatalf("single file: %#v, %v", advice, err)
 	}
 
 	// A directory is walked: split/users.json holds the tag, split/api.json
 	// does not.
-	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "split")), "in-10m")
+	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "split")), "in-10m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferCapped {
 		t.Fatalf("directory: %#v, %v", advice, err)
 	}
 
 	// in-1m is only in split/broken.json, which does not parse. Whether it
 	// caps queued data is unknown, and the advice must not guess.
-	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "split")), "in-1m")
+	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "split")), "in-1m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferNotInspected {
 		t.Fatalf("tag seen only where the config is unreadable: %#v, %v", advice, err)
 	}
@@ -173,13 +173,13 @@ func TestInboundBufferAdviserReadsTheRuntimeConfig(t *testing.T) {
 	writeBufferConfig(t, dir, map[string]string{
 		"plain.json": `{"inbounds":[{"tag":"in-1m","port":8443,"streamSettings":{"sockopt":{"mark":100}}}]}`,
 	})
-	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "plain.json")), "in-1m")
+	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "plain.json")), "in-1m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferUncapped || advice.Snippet != InboundBufferSnippet {
 		t.Fatalf("uncapped: %#v, %v", advice, err)
 	}
 
 	// A tag nobody defines is not inspected, not uncapped.
-	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "plain.json")), "no-such-tag")
+	advice, err = adviser.Advise(ctx, cappedTarget(filepath.Join(dir, "plain.json")), "no-such-tag", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferNotInspected {
 		t.Fatalf("missing tag: %#v, %v", advice, err)
 	}
@@ -192,18 +192,18 @@ func TestInboundBufferAdviserWhenTheConfigCannotBeRead(t *testing.T) {
 	// No config path at all: the runtime was found but nothing says where
 	// its config is. This is what a container without a mounted config
 	// looks like.
-	advice, err := adviser.Advise(ctx, bufferTarget(), "in-10m")
+	advice, err := adviser.Advise(ctx, bufferTarget(), "in-10m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferNotInspected || !strings.Contains(advice.Reason, "no Xray config path") {
 		t.Fatalf("no config path: %#v, %v", advice, err)
 	}
 
 	// A path that does not exist.
-	advice, err = adviser.Advise(ctx, bufferTarget(filepath.Join(t.TempDir(), "gone.json")), "in-10m")
+	advice, err = adviser.Advise(ctx, bufferTarget(filepath.Join(t.TempDir(), "gone.json")), "in-10m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferNotInspected {
 		t.Fatalf("missing file: %#v, %v", advice, err)
 	}
 
-	if _, err := adviser.Advise(ctx, bufferTarget("x.json"), "  "); err == nil {
+	if _, err := adviser.Advise(ctx, bufferTarget("x.json"), "  ", BufferDirectionDownload); err == nil {
 		t.Fatal("an empty tag must be rejected")
 	}
 }
@@ -216,8 +216,68 @@ func TestInboundBufferAdviserNeverGuessesUncapped(t *testing.T) {
 	adviser.readFile = func(string) ([]byte, error) { return nil, errors.New("permission denied") }
 	adviser.statPath = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 
-	advice, err := adviser.Advise(context.Background(), bufferTarget("/etc/xray/config.json"), "in-10m")
+	advice, err := adviser.Advise(context.Background(), bufferTarget("/etc/xray/config.json"), "in-10m", BufferDirectionDownload)
 	if err != nil || advice.State != InboundBufferNotInspected || advice.Snippet != "" {
 		t.Fatalf("unreadable config: %#v, %v", advice, err)
+	}
+}
+
+// An upload leaves Xray on the outbound socket, and the inbound's cap never
+// reaches that socket: measured on a real Xray, an upload with the cap on
+// the inbound alone still holds 2.5 MB toward the origin. So for upload the
+// inbound alone is not enough, and the advice must say so and name the
+// outbound.
+func TestInboundBufferAdviceForUploadNeedsTheOutboundToo(t *testing.T) {
+	const cap = `{"tag":"in","port":443,"streamSettings":{"sockopt":{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]}}}`
+	const plainOut = `{"tag":"direct","protocol":"freedom"}`
+	const cappedOut = `{"tag":"direct","protocol":"freedom","streamSettings":{"sockopt":{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"25","value":"32768","type":"int"}]}}}`
+
+	dir := t.TempDir()
+	writeBufferConfig(t, dir, map[string]string{
+		"inonly.json": `{"inbounds":[` + cap + `],"outbounds":[` + plainOut + `]}`,
+		"both.json":   `{"inbounds":[` + cap + `],"outbounds":[` + cappedOut + `]}`,
+		"mixed.json":  `{"inbounds":[` + cap + `],"outbounds":[` + cappedOut + `,` + plainOut + `]}`,
+		"noout.json":  `{"inbounds":[` + cap + `]}`,
+	})
+	adviser := NewInboundBufferAdviser()
+	ctx := context.Background()
+
+	// Download: the inbound's own cap is what matters, and it is there.
+	if advice, _ := adviser.Advise(ctx, bufferTarget(filepath.Join(dir, "inonly.json")), "in", BufferDirectionDownload); advice.State != InboundBufferCapped {
+		t.Fatalf("download, cap on inbound: %#v", advice)
+	}
+
+	// Upload: the same config leaves the origin-facing queue unbounded, and
+	// the advice must name the outbound that lacks the cap.
+	inonly, err := adviser.Advise(ctx, bufferTarget(filepath.Join(dir, "inonly.json")), "in", BufferDirectionUpload)
+	if err != nil || inonly.State != InboundBufferUncapped || inonly.OutboundTag != "direct" || inonly.OutboundSnippet != OutboundBufferSnippet {
+		t.Fatalf("upload, cap on inbound only: %#v, %v", inonly, err)
+	}
+	if inonly.Snippet != "" {
+		t.Fatalf("the inbound already carries its cap, so it must not be told to add one: %#v", inonly)
+	}
+
+	// With the cap on both, upload is bounded. With one outbound uncapped it
+	// is not: traffic may leave through it. With no outbound at all there is
+	// nothing to read, so it is unknown.
+	for _, tc := range []struct {
+		file  string
+		state InboundBufferState
+	}{
+		{"both.json", InboundBufferCapped},
+		{"mixed.json", InboundBufferUncapped},
+		{"noout.json", InboundBufferNotInspected},
+	} {
+		got, err := adviser.Advise(ctx, bufferTarget(filepath.Join(dir, tc.file)), "in", BufferDirectionUpload)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.file, err)
+		}
+		if got.State != tc.state {
+			t.Errorf("%s: upload state %q (%s), want %q", tc.file, got.State, got.Reason, tc.state)
+		}
+	}
+
+	if _, err := adviser.Advise(ctx, bufferTarget(filepath.Join(dir, "both.json")), "in", BufferDirection("sideways")); err == nil {
+		t.Fatal("an unknown direction must be rejected")
 	}
 }
