@@ -38,7 +38,7 @@ const (
 // also keeps dry-run previews accurate.
 //
 // Deferred: not wired into production; the mark-attachment path
-// (AppendMarkAttachmentApply at limit.go:1616) is the live idempotency
+// (AppendMarkAttachmentApply in mark_attachment.go) is the live idempotency
 // mechanism for the production flow, and the executor's execution-time
 // already-exists recovery (recoverExistingObject in runner.go) is the
 // correctness backstop that covers these same cases by re-inspecting the

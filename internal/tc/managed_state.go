@@ -113,52 +113,6 @@ func (s ManagedStateSet) Validate() error {
 	return nil
 }
 
-// StaleManagedObject captures one observed owned object that no longer has a
-// desired counterpart together with the current cleanup gate.
-type StaleManagedObject struct {
-	Object          ManagedObject `json:"object"`
-	CleanupEligible bool          `json:"cleanup_eligible"`
-	CleanupReason   string        `json:"cleanup_reason,omitempty"`
-}
-
-func (s StaleManagedObject) Validate() error {
-	if err := s.Object.Validate(); err != nil {
-		return err
-	}
-	if strings.TrimSpace(s.CleanupReason) == "" {
-		return errors.New("stale managed object cleanup reason is required")
-	}
-
-	return nil
-}
-
-// ManagedStateInventory compares desired and observed owned backend objects and
-// makes stale ownership explicit for later reconcile loops.
-type ManagedStateInventory struct {
-	OwnerKey string               `json:"owner_key,omitempty"`
-	Desired  []ManagedObject      `json:"desired,omitempty"`
-	Observed []ManagedObject      `json:"observed,omitempty"`
-	Stale    []StaleManagedObject `json:"stale,omitempty"`
-}
-
-func (i ManagedStateInventory) Validate() error {
-	desired := ManagedStateSet{OwnerKey: i.OwnerKey, Objects: i.Desired}
-	if err := desired.Validate(); err != nil {
-		return fmt.Errorf("invalid desired managed state: %w", err)
-	}
-	observed := ManagedStateSet{OwnerKey: i.OwnerKey, Objects: i.Observed}
-	if err := observed.Validate(); err != nil {
-		return fmt.Errorf("invalid observed managed state: %w", err)
-	}
-	for index, stale := range i.Stale {
-		if err := stale.Validate(); err != nil {
-			return fmt.Errorf("invalid stale managed object at index %d: %w", index, err)
-		}
-	}
-
-	return nil
-}
-
 // DesiredManagedState derives the backend objects RayLimit intends to keep
 // after one plan succeeds.
 func DesiredManagedState(plan Plan) (ManagedStateSet, error) {

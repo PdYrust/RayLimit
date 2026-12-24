@@ -45,13 +45,6 @@ func (s Snapshot) Unreadable() bool {
 	return s.ReadError != nil
 }
 
-// UnreadableSnapshot builds a soft-fail snapshot recording that tc state for the
-// device could not be read. Reconcile and control-loop callers treat it as a
-// "defer" signal rather than as empty observed state.
-func UnreadableSnapshot(device string, readErr error) Snapshot {
-	return Snapshot{Device: strings.TrimSpace(device), ReadError: readErr}
-}
-
 // Validate checks that the snapshot is internally consistent.
 func (s Snapshot) Validate() error {
 	if s.ReadError != nil {
