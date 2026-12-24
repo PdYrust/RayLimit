@@ -47,10 +47,14 @@ The installer verifies the release `SHA256SUMS` before copying anything into pla
 Highlights since the previous release line. See the [documentation hub](https://pdyrust.github.io/RayLimit/) for details.
 
 - **Sanaei-fork support.** Discovery recognizes `sanaei*` fork binaries in addition to vanilla `xray`/`xray-core`. When a fork's `StatsUserOnline` service is not enabled, live session queries now report a clear, actionable error instead of a silent "no sessions".
-- **Plain-text `tc`/`nft` fallback.** State parsing works on hosts whose `tc` or `nft` ignore JSON (`-j`) output, falling back to plain-text parsing automatically.
+- **Plain-text `tc`/`nft` fallback.** State parsing works on hosts whose `tc` or `nft` ignore JSON (`-j`) output and on hosts whose `tc` prints malformed JSON (iproute2 5.15, Ubuntu 22.04), falling back to plain text automatically.
 - **Idempotent re-apply.** Re-applying a limit against an already-managed device preserves existing sibling classes and filters instead of tearing the tree down, with an execution-time recovery backstop.
 - **Binary-override flags.** `--xray-binary`, `--tc-binary`, `--nft-binary`, and `--container-cli` (each with a `RAYLIMIT_*` env equivalent) let you point RayLimit at non-standard binaries.
 - **Checksum-verified install.** `install.sh` and `update.sh` verify the packaged `SHA256SUMS`.
+- **Online users on vanilla Xray.** The online-user name Xray reports (`user>>>alice>>>online`) is now reduced to the email before the per-user lookup, so `per_ip` sees live clients on vanilla Xray-core instead of reporting no evidence.
+- **Limits survive a restart.** Limiter identity follows the executable path (host process) or container id instead of the PID, so `limit --remove` finds a limit after Xray restarts. Limits applied by older builds are found too.
+- **`--ip all` is really runtime-local now.** The shared baseline is a filter keyed on the runtime's socket mark instead of a `matchall` that shaped the whole device, including every other service on it. Add `streamSettings.sockopt.mark` to the runtime's client inbounds; without a mark `--ip all` is refused rather than throttling the host.
+- **Remove and re-apply on Ubuntu 22.04.** `tc` from iproute2 5.15 prints u32 filter options as malformed JSON; RayLimit now re-reads the filter state in plain text. A `--remove` no longer aborts on a filter that is already absent.
 
 ## Current Speed Limiter Families
 
@@ -65,18 +69,20 @@ Highlights since the previous release line. See the [documentation hub](https://
 ```bash
 raylimit --help
 raylimit discover
-raylimit discover --xray-binary /opt/sanaei/sanaei-linux-amd64
+raylimit --xray-binary /opt/fork/stealth-fork-amd64 discover
 raylimit inspect --pid 1234
 raylimit limit --pid 1234 --inbound api-in --device eth0 --direction upload --rate 2048
 ```
 
 ## Global Flags
 
-Place global flags before the subcommand. A flag wins over its environment variable.
+Place global flags **before** the subcommand (`raylimit --xray-binary /path discover`, not `raylimit discover --xray-binary /path`). A flag wins over its environment variable.
+
+`--xray-binary` is for forks with a non-xray binary name. RayLimit finds an Xray process by its executable name, so a fork named `stealth-fork-amd64` is invisible until you point `--xray-binary` at its path (or its bare name); it is then discovered like any other runtime and its binary is used for API queries. A fork already named `xray*` or `sanaei*` needs no flag.
 
 | Flag                    | Environment variable      | Purpose                                                                  |
 | ----------------------- | ------------------------- | ------------------------------------------------------------------------ |
-| `--xray-binary <path>`  | `RAYLIMIT_XRAY_BINARY`    | Override the Xray binary path/name                                       |
+| `--xray-binary <path>`  | `RAYLIMIT_XRAY_BINARY`    | Discover a running fork whose binary path or name is not an xray name, and use it for API queries |
 | `--container-cli <name>`| `RAYLIMIT_CONTAINER_CLI`  | Container CLI for discovery and queries (default `docker`; `podman`, `nerdctl`) |
 | `--tc-binary <path>`    | `RAYLIMIT_TC_BINARY`      | Override the `tc` binary path                                            |
 | `--nft-binary <path>`   | `RAYLIMIT_NFT_BINARY`     | Override the `nft` binary path                                           |

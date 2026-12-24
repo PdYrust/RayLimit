@@ -23,10 +23,10 @@ These overrides are set on the root command, before the subcommand, and apply to
 
 | Flag | Environment variable | Purpose |
 | ---- | -------------------- | ------- |
-| `--xray-binary <path>` | `RAYLIMIT_XRAY_BINARY` | Override the Xray binary path/name (see [Runtime Targeting](../core-concepts/runtime-targeting)) |
+| `--xray-binary <path>` | `RAYLIMIT_XRAY_BINARY` | Discover a running fork whose binary path or name is not an xray name, and use it for API queries (see [Runtime Targeting](../core-concepts/runtime-targeting)) |
 | `--container-cli <name>` | `RAYLIMIT_CONTAINER_CLI` | Container CLI: `docker` (default), `podman`, `nerdctl` |
-| `--tc-binary <path>` | `RAYLIMIT_TC_BINARY` | Override the `tc` binary path |
-| `--nft-binary <path>` | `RAYLIMIT_NFT_BINARY` | Override the `nft` binary path |
+| `--tc-binary <path>` | `RAYLIMIT_TC_BINARY` | Use this `tc` for the plan, the state reads, and execution |
+| `--nft-binary <path>` | `RAYLIMIT_NFT_BINARY` | Use this `nft` for every rule RayLimit adds or removes |
 | `--log-level <level>` | `RAYLIMIT_LOG_LEVEL` | Diagnostic verbosity: `error\|warn\|info\|debug` (default `error`) |
 
 The `limit`-specific flags are `--execute`, `--allow-missing-tc-state`, `--format`, and `--skip-privilege-check` (env `RAYLIMIT_SKIP_PRIVILEGE_CHECK`). `--skip-privilege-check` skips the up-front privilege check and trusts `CAP_NET_ADMIN`; real `tc` commands still enforce `EPERM`.

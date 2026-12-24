@@ -41,16 +41,19 @@ Use JSON when you need:
 
 Discovery recognizes both vanilla Xray and the Sanaei fork through prefix-matched binary names, plus container image, command, label, and published-port signals. The full detection and binary-resolution rules live in [Runtime Targeting](../core-concepts/runtime-targeting); discovery is where those signals first surface.
 
-Point discovery at a fork binary installed at a non-standard path:
+Discover a running fork whose binary does not have an xray name. RayLimit recognises runtimes by their executable name, so a fork installed as `stealth-fork-amd64` stays invisible until you name it. The override is a global flag and goes before the subcommand; give the full path or just the binary name:
 
 ```bash
-sudo raylimit discover --xray-binary /opt/sanaei/sanaei-linux-amd64
+sudo raylimit --xray-binary /opt/fork/stealth-fork-amd64 discover
+sudo raylimit --xray-binary stealth-fork-amd64 discover
 ```
+
+The discovered runtime reports why it matched (`executable path "..." matched --xray-binary`), so you can tell an override match from a name match. A fork whose binary is already named `xray*` or `sanaei*` needs no flag.
 
 Scan containers under a non-default CLI:
 
 ```bash
-sudo raylimit discover --container-cli podman
+sudo raylimit --container-cli podman discover
 ```
 
 When running containers are scanned but none match any Xray signal, discovery records a `no_matches` limitation. It is informational, not fatal: host-process results (and other sources) are still returned.

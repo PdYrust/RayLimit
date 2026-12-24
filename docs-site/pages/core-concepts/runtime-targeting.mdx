@@ -21,7 +21,16 @@ Runtime locality is part of the product contract:
 - another runtime gets a different identity even if the tag or IP string is the same
 - observation, reconcile, and cleanup all stay inside that runtime boundary
 
-That matters directly for the IP model. `--ip all` is always scoped to one selected runtime only. In shared mode it is one runtime-local shared baseline. In `per_ip` mode it expands only the client IPs currently proven for that runtime. It is not a host-global default and it does not automatically cover other runtimes on the same host.
+That matters directly for the IP model. `--ip all` is always scoped to one selected runtime only. In shared mode it is one runtime-local shared baseline, keyed on the runtime's socket mark (see [Limiters › IP › The Socket Mark Requirement](../limiters/ip#the-socket-mark-requirement); without a mark it is refused). In `per_ip` mode it expands only the client IPs currently proven for that runtime. It is not a host-global default and it does not automatically cover other runtimes on the same host.
+
+## Limits Survive A Runtime Restart
+
+A limiter identity is derived from what stays the same across a restart, not from the PID: for a host process it is the executable path, for a container it is the container id. When Xray restarts and comes back with a new PID, `limit --remove` with the new `--pid` still finds the class and filter that were applied before the restart and takes them down. You do not need the old PID.
+
+Two consequences:
+
+- Two Xray processes started from the **same executable** on one host share a limiter identity per IP. If you run more than one Xray from the same binary, limit them through different client IPs, or run them as containers so each has its own id.
+- Limits applied by a RayLimit build older than this one were keyed on the PID. `--remove` still finds them: when nothing is installed under the current identity, it looks once under the identity the older build used.
 
 ## Selection Rules That Matter In Practice
 
@@ -109,10 +118,10 @@ For container runtimes:
 2. the detected in-container binary basename
 3. the literal `"xray"` fallback
 
-Use `--xray-binary` when the fork binary lives at a non-standard path:
+Use `--xray-binary` when the fork's binary does not carry an xray-family name (`xray*`, `sanaei*`), whatever path it is installed at. It is a global flag and goes before the subcommand:
 
 ```bash
-sudo raylimit discover --xray-binary /opt/sanaei/sanaei-linux-amd64
+sudo raylimit --xray-binary /opt/fork/stealth-fork-amd64 discover
 ```
 
 ### Container CLI Override
@@ -120,7 +129,7 @@ sudo raylimit discover --xray-binary /opt/sanaei/sanaei-linux-amd64
 Discovery and container queries default to `docker`. Use `--container-cli` (or `RAYLIMIT_CONTAINER_CLI`) to select `podman` or `nerdctl`:
 
 ```bash
-sudo raylimit discover --container-cli podman
+sudo raylimit --container-cli podman discover
 ```
 
 ## Why Selection Discipline Matters

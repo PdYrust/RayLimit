@@ -64,11 +64,38 @@ Choose `per_ip` when you want RayLimit to expand the current live client IP set 
 In shared mode:
 
 - RayLimit plans one runtime-local all-IP baseline
-- the concrete backend path is one direct `matchall` attachment
+- the concrete backend path is one `fw` filter keyed on the runtime's socket mark
 - apply, no-op, replace, and remove work as one shared all-IP subject
 - the selected runtime keeps one explicit baseline per device and direction
 
-This is the original all-IP model and it remains the default.
+### The Socket Mark Requirement
+
+A shared baseline covers *every* client of the runtime, so there is no client IP to match on. The only thing that tells this runtime's packets apart from any other traffic on the same device is a **socket mark**: a number Xray stamps onto its own packets through `streamSettings.sockopt.mark`. RayLimit reads it from the runtime's configuration and builds the filter from it.
+
+Add the same non-zero `mark` under `streamSettings.sockopt` to **every inbound that carries client traffic**, then restart Xray:
+
+```json
+{
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": { "auth": "noauth" },
+      "streamSettings": { "sockopt": { "mark": 255 } }
+    }
+  ]
+}
+```
+
+- Use one number for the whole runtime, and a number nothing else on the host uses. RayLimit refuses a runtime whose client inbounds carry different marks.
+- The API inbound does not need it: it carries no client traffic, and RayLimit ignores it when checking consistency.
+- Nothing changes for users. The mark lives only in the server's Xray configuration; client apps and their configs are untouched.
+- Xray runs as root without any problem: the mark is set by Xray itself, not by a process identity.
+
+If a runtime has no usable mark, `--ip all --execute` is **refused** with a message that says what to add. It never falls back to a filter that matches every packet, because on a shared device that would throttle the host's other services along with Xray. Older RayLimit builds installed such a filter; if `tc filter show dev <device>` lists a `matchall` filter under a RayLimit root qdisc, it was left by one of them and a current build's `--remove` takes it down.
+
+Panels such as X-UI or Marzban generate the Xray configuration from a template, so the mark has to go into the template; otherwise it is lost the next time the panel rewrites the configuration.
 
 ## Evidence-Expanded `per_ip`
 
@@ -86,8 +113,8 @@ This is still runtime-local. It does not use an external IP discovery service an
 For `per_ip`, the current evidence state is part of the operator contract:
 
 - available evidence with usable client IPs produces concrete per-target work
-- `no_sessions` means no current live client IPs were visible for that runtime, so there is no concrete per-IP work to apply or remove
-- unavailable or insufficient evidence blocks planning and refuses live execution
+- `no_sessions` means no current live client IPs were visible for that runtime, so there is no concrete per-IP work to apply or remove. A user that has just disconnected is offline for this purpose, even while Xray still lists its empty online map
+- unavailable evidence blocks planning and refuses live execution
 - available evidence that yields no usable client IPs after normalization also blocks concrete per-IP work
 
 ### Current `per_ip` Scope
@@ -152,7 +179,7 @@ Canonical-equivalent inputs map to the same specific IP identity after normaliza
 
 IP is concrete because RayLimit can build direct `tc` attachment rules:
 
-- the shared all-IP baseline uses a runtime-local `matchall` attachment
+- the shared all-IP baseline uses a `fw` attachment keyed on the runtime's socket mark, which is what keeps it runtime-local
 - the `per_ip` all-IP mode expands into concrete specific-IP classify or pass work for each current client IP
 - a specific rate override uses a direct client-IP classify rule
 - a specific unlimited exception uses a direct client-IP pass rule

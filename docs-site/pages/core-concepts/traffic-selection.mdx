@@ -66,4 +66,4 @@ Traffic selection alone is not enough for live mutation. RayLimit must also prov
 - inbound is concrete only when one readable concrete TCP listener can be derived
 - outbound is concrete only when one unique non-zero socket mark can be derived
 
-For `per_ip`, unavailable or insufficient evidence blocks planning and refuses execution. `no_sessions` means there is no current concrete per-IP work for that runtime. When proof does not exist, RayLimit blocks instead of fabricating a weaker identity.
+For `per_ip`, unavailable evidence blocks planning and refuses execution. `no_sessions` means there is no current concrete per-IP work for that runtime; this includes the moment right after a client disconnects, while Xray still holds that user's empty online map. When proof does not exist, RayLimit blocks instead of fabricating a weaker identity.

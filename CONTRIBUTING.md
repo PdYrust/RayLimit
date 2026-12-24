@@ -44,17 +44,53 @@ Conditional checks:
 
 ## Environment Variables For Testing
 
-Each global override flag has a `RAYLIMIT_` environment fallback. The flag wins; the environment variable is the lowest-priority fallback and is consulted only when the flag is not set. This makes env vars convenient for tests and CI without rewriting command lines.
+Each global override flag has a `RAYLIMIT_` environment fallback. The flag wins; the environment variable is the lowest-priority fallback and is consulted only when the flag is not set. This makes env vars convenient for tests and CI without rewriting command lines. The last row is different: it is read by the test suite itself and has no flag.
 
 | Environment variable | Equivalent flag | Notes |
 | -------------------- | --------------- | ----- |
-| `RAYLIMIT_XRAY_BINARY` | `--xray-binary` | Xray binary path/name |
+| `RAYLIMIT_XRAY_BINARY` | `--xray-binary` | Path or name of a running fork whose binary is not an xray name; also used for API queries |
 | `RAYLIMIT_CONTAINER_CLI` | `--container-cli` | `docker` (default), `podman`, `nerdctl` |
 | `RAYLIMIT_TC_BINARY` | `--tc-binary` | `tc` binary path |
 | `RAYLIMIT_NFT_BINARY` | `--nft-binary` | `nft` binary path |
 | `RAYLIMIT_LOG_LEVEL` | `--log-level` | `error\|warn\|info\|debug` (default `error`) |
 | `RAYLIMIT_SKIP_PRIVILEGE_CHECK` | `--skip-privilege-check` (`limit`) | Trust `CAP_NET_ADMIN`; real `tc` still enforces `EPERM` |
 | `RAYLIMIT_SKIP_CHECKSUM` | `--skip-checksum` (installer scripts) | Bypass `SHA256SUMS` verification |
+| `RAYLIMIT_TEST_XRAY_BINARY` | — (tests only) | Path to a real `xray` executable for the live tests (see below) |
+
+## Tests That Run A Real Xray
+
+Most of the suite is hermetic: every `xray`, `tc`, `nft`, and `docker` call is stubbed, so `make test` needs nothing installed. Those stubs only assume what the runtime returns. A smaller set of tests, named `TestLive…`, run the real thing to keep those assumptions honest.
+
+Two tiers exist:
+
+- **Live Xray tests** (`internal/xraytest`, `internal/discovery/live_xray_test.go`, `internal/cli/live_limit_test.go`). They start a real Xray-core on loopback with kernel-chosen ports, drive a SOCKS5 client through it, and never touch `tc` or `nft`. They need only a real `xray` binary.
+- **Live execution tests** (`internal/cli/live_execute_test.go`). They run `raylimit limit --execute` with the real `tc` binary and measure actual throughput on `lo`. Because they shape `lo`, they run only as root inside a pristine network namespace whose kernel provides `htb`, and skip everywhere else.
+
+Both tiers skip when their prerequisites are missing, which is the case in CI. To run them locally, point them at an Xray executable:
+
+```bash
+RAYLIMIT_TEST_XRAY_BINARY=/path/to/xray make test
+```
+
+To run the execution tier too, do it as root inside a network namespace. The namespace gives the tests a `lo` of their own, so the host's devices and services are never shaped:
+
+```bash
+go test -c -o /tmp/cli.test ./internal/cli
+sudo ip netns add raylimit-test
+sudo ip netns exec raylimit-test ip link set lo up
+sudo ip netns exec raylimit-test env RAYLIMIT_TEST_XRAY_BINARY=/path/to/xray \
+  /tmp/cli.test -test.run TestLiveExecute -test.v
+sudo ip netns del raylimit-test
+```
+
+A missing binary or sandbox must only ever skip. A live test that fails is a real behaviour change, either in RayLimit or in Xray, and must not be silenced by loosening the test.
+
+When adding one:
+
+- Put reusable process plumbing in `internal/xraytest` rather than in the test file.
+- Assert on values Xray really produces. `internal/xraytest`'s own tests pin those values (for example, the `user>>><email>>>online` record shape and that a `127.0.0.1` client is never reported online); extend them if you rely on a new one.
+- Make the client connect from `127.0.0.2`, not `127.0.0.1`. Xray ignores a client whose source address is exactly `127.0.0.1`, so such a test would pass vacuously or fail misleadingly.
+- Before trusting a new live test, confirm it fails against the behaviour it guards. A test that passes both before and after a fix proves nothing.
 
 ## Adding a New Xray-Family Binary To Detection
 

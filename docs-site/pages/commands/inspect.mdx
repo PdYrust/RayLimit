@@ -39,7 +39,7 @@ If multiple targets match and `--all` is not set, RayLimit returns a selection e
 
 `inspect` honors the root-command global overrides (see [limit › Global Flags](limit#global-flags) for the full table). The two most relevant to inspection are:
 
-- `--xray-binary <path>` (`RAYLIMIT_XRAY_BINARY`) — query a fork binary at a non-standard path; see [Runtime Targeting](../core-concepts/runtime-targeting) for resolution precedence.
+- `--xray-binary <path>` (`RAYLIMIT_XRAY_BINARY`) — lets a running fork with a non-xray binary name be found at all, so `inspect` can select it. Inspection itself reads configuration and process metadata; it does not run the binary. Give the full path or the bare name, before the subcommand; see [Runtime Targeting](../core-concepts/runtime-targeting).
 - `--container-cli <name>` (`RAYLIMIT_CONTAINER_CLI`) — inspect runtimes under `podman` or `nerdctl` instead of `docker`.
 
 For deeper diagnostics, add `--log-level debug` (`RAYLIMIT_LOG_LEVEL`) before the subcommand:

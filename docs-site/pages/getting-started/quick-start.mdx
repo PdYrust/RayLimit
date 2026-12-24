@@ -14,10 +14,10 @@ Use text when you are selecting a target manually. Use JSON when another tool or
 If your runtime is the Sanaei fork installed at a non-standard path, point discovery at its binary (vanilla Xray is detected automatically):
 
 ```bash
-sudo raylimit discover --xray-binary /opt/sanaei/sanaei-linux-amd64
+sudo raylimit --xray-binary /opt/fork/stealth-fork-amd64 discover
 ```
 
-The same `--xray-binary` override (env `RAYLIMIT_XRAY_BINARY`) can be set before `inspect` and `limit` too. See [Runtime Targeting](../core-concepts/runtime-targeting) for detection and resolution details.
+`--xray-binary` is a global flag: it goes before the subcommand, and a fork needs it only when its binary has a name other than `xray*` or `sanaei*`. It also selects the binary used for API queries in `limit`. See [Runtime Targeting](../core-concepts/runtime-targeting) for detection and resolution details.
 
 ## 2. Inspect One Runtime
 

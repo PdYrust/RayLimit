@@ -11,17 +11,44 @@ Typical signal:
 
 Install the Linux `tc` userspace tool and verify it is in `PATH`.
 
-## `parse class state: invalid character 'c' looking for beginning of value`
+## `tc filter output was not parsable as JSON or plain text` or `parse class state: invalid character`
 
-This means the `tc` binary did not emit JSON for `-j` (some builds silently ignore the flag and print plain text). Current RayLimit auto-detects this and falls back to plain-text parsing of `tc` and `nft` output, so you should not see this error on a current build.
+Both mean RayLimit could not read `tc` state. Two forms exist:
 
-If you still hit it, you are on an older RayLimit build that assumed JSON output — upgrade. If a custom `tc` lives at a non-standard path, point RayLimit at it with `--tc-binary` (env `RAYLIMIT_TC_BINARY`).
+- `parse class state: invalid character 'c'`: the `tc` binary ignored `-j` and printed plain text. RayLimit detects this and parses the text, so a current build does not show it.
+- `tc filter output was not parsable as JSON or plain text: [{"parent":...,"options":{fh 800: ...`: `tc` printed something that starts like JSON but is not valid JSON. iproute2 5.15, the iproute2 of Ubuntu 22.04, does this for `u32` filters: the `options` object has unquoted keys and values. On such hosts every `limit --remove` and re-apply used to fail with this error, even though the limit itself had been applied. RayLimit now re-reads the filter state in plain text, so the error is gone on a current build.
 
-## `StatsUserOnline service not enabled` (Sanaei fork only)
+If you still see either, you are on an older RayLimit build — upgrade. If a custom `tc` lives at a non-standard path, point RayLimit at it with `--tc-binary` (env `RAYLIMIT_TC_BINARY`).
 
-The Sanaei fork requires the `StatsUserOnline` service in the Xray config's `api.services` array before live online-user queries return evidence. When it is missing, RayLimit now reports this typed error instead of silently returning "no sessions".
+## `limit --remove` Does Nothing After Xray Restarted
 
-Add the service and restart Xray:
+A limit applied before Xray was restarted stays on the device after `--remove` reports success. The client is still slow, and `tc class show dev <device>` still lists an `htb` class with the old rate.
+
+RayLimit derives the identity of a limit from the executable path (host process) or container id, so a new PID does not hide it on a current build. If you see this, you are on an older build that keyed the identity on the PID — upgrade, then run the same `--remove` again; the newer build also finds limits the older one applied.
+
+## `limit --remove` fails with `Filter with specified priority/protocol not found`
+
+Removing an `--ip <addr>` limit deletes the attachment of both modes the address could have (limited and unlimited), and at least one of them is never installed. On older builds the first "not found" aborted the removal and left the real filter in place. A current build treats an absent object as already removed and carries on with the rest; the step shows as skipped in the report.
+
+If the limit is still in place after `--remove`, check `tc filter show dev <device>` for a filter whose `pref` matches the skipped step, and upgrade if you are on an older build.
+
+## No online users (or `StatsUserOnline service not enabled`)
+
+Live online-user evidence depends on Xray actually tracking online users, which is a per-user policy setting. On vanilla Xray, add `statsUserOnline` to the policy level that your inbound users use and restart Xray:
+
+```json
+{
+  "policy": {
+    "levels": {
+      "0": { "statsUserOnline": true }
+    }
+  }
+}
+```
+
+Without it, Xray never records online users, so every `per_ip` run reports `no_sessions` no matter how many clients are connected.
+
+The Sanaei fork additionally requires the `StatsUserOnline` service in the `api.services` array. When it is missing, RayLimit reports this typed error instead of silently returning "no sessions":
 
 ```json
 {
@@ -32,7 +59,12 @@ Add the service and restart Xray:
 }
 ```
 
-This gate applies only to runtimes detected as the Sanaei fork; vanilla Xray is unaffected.
+That gate applies only to runtimes detected as the Sanaei fork; vanilla Xray is unaffected.
+
+Two Xray behaviours are worth knowing when a result looks surprising:
+
+- Xray never records a client whose source address is exactly `127.0.0.1` or `::1` as online. Connections that originate on the Xray host itself are invisible to `per_ip`.
+- After a client disconnects, Xray keeps the user's online map briefly with no IPs. RayLimit treats such a user as offline and keeps reporting every other online user; one hang-up does not fail the whole run.
 
 ## `RTNETLINK answers: File exists` on re-apply
 
@@ -87,16 +119,24 @@ It does not work with:
 - `--inbound`
 - `--outbound`
 
+## `--ip all` is refused: `the shared --ip all baseline requires ... sockopt.mark`
+
+A shared `--ip all` limit has no client IP to match on. The only way to shape that one runtime rather than the whole device is a socket mark, and this runtime's inbounds do not carry a consistent one.
+
+Add the same non-zero `mark` under `streamSettings.sockopt` to every inbound that carries client traffic, restart Xray, and run the command again. See [Limiters › IP › The Socket Mark Requirement](../limiters/ip#the-socket-mark-requirement). RayLimit does this on purpose: without a mark the only filter it could install would match every packet on the device and slow down the host's other services with it.
+
 ## Shared All-IP Baseline Does Not Behave Like Host-Global State
 
-That is expected. `--ip all` in its default `shared` mode is runtime-local. If another runtime still has unshaped traffic, that does not mean the shared baseline failed. It means the other runtime is outside the selected subject.
+That is expected. `--ip all` in its default `shared` mode is runtime-local: it matches the selected runtime's socket mark and nothing else. If another runtime still has unshaped traffic, that does not mean the shared baseline failed. It means the other runtime is outside the selected subject.
+
+If instead you find that other services on the host were slowed by a `--ip all` limit, the filter on the device is a `matchall` left by an older RayLimit build. Upgrade and run the same `--remove`; the current build takes it down and only ever installs mark-based filters.
 
 ## `per_ip` Has No Concrete Work
 
 When `--ip all --ip-aggregation per_ip` does not produce concrete per-IP work, the report is usually telling you one of these:
 
-- live client IP evidence is unavailable or insufficient, so planning is blocked and execution is refused
-- the runtime currently has `no_sessions`, so there is no concrete per-IP work to apply or remove
+- the runtime currently has `no_sessions`, so there is no concrete per-IP work to apply or remove. If clients are connected but still nothing shows up, check that Xray's policy enables `statsUserOnline` (see "No online users" above)
+- live client IP evidence is unavailable, so planning is blocked and execution is refused
 - live evidence was available, but no usable client IPs remained after normalization
 
 Read the per-IP evidence state and per-IP reconcile state before changing the command. `per_ip` depends on the current live client IP set. It does not guess unseen clients and it does not fall back silently to the shared baseline.
