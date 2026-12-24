@@ -139,6 +139,11 @@ type Options struct {
 	// accounts, on its own port, so tests can give two inbounds different
 	// limits. Its address is exposed as SocksAddrB.
 	SecondInbound *SecondInboundOptions
+	// Sockopt sets streamSettings.sockopt for the main SOCKS inbound, as raw
+	// JSON. The second inbound has its own, in SecondInboundOptions. The two
+	// are independent, which is what lets one Xray give each inbound its own
+	// TCP buffer. It replaces any SocketMark stream settings on that inbound.
+	Sockopt json.RawMessage
 	// vlessInbounds is set by StartVLESS and adds VLESS inbounds to the
 	// server config. It is unexported because a caller should use StartVLESS.
 	vlessInbounds []VLESSInbound
@@ -148,6 +153,8 @@ type Options struct {
 type SecondInboundOptions struct {
 	Tag      string
 	Accounts []Account
+	// Sockopt sets streamSettings.sockopt for this inbound, as raw JSON.
+	Sockopt json.RawMessage
 }
 
 // Start launches a real Xray-core with a loopback-only API inbound, a
@@ -216,6 +223,9 @@ func Start(t *testing.T, opts Options) *Runtime {
 	if len(stream) != 0 {
 		socksInbound["streamSettings"] = stream
 	}
+	if len(opts.Sockopt) != 0 {
+		socksInbound["streamSettings"] = map[string]any{"sockopt": opts.Sockopt}
+	}
 	// The inbound list starts with the API inbound and the first SOCKS
 	// inbound, and grows by a second SOCKS inbound when one is requested.
 	inbounds := []any{map[string]any{
@@ -242,6 +252,9 @@ func Start(t *testing.T, opts Options) *Runtime {
 		}
 		if len(stream) != 0 {
 			second["streamSettings"] = stream
+		}
+		if len(opts.SecondInbound.Sockopt) != 0 {
+			second["streamSettings"] = map[string]any{"sockopt": opts.SecondInbound.Sockopt}
 		}
 		inbounds = append(inbounds, second)
 	}
@@ -452,6 +465,30 @@ type Client struct {
 // Connect opens a SOCKS5 stream for account, bound to local so the source
 // address Xray sees is not the 127.0.0.1 it ignores. The stream stays open,
 // with the origin trickling a response body, until Close is called.
+// ConnectVia is Connect through a specific SOCKS inbound of this runtime,
+// so a test can drive the second inbound.
+func (r *Runtime) ConnectVia(t *testing.T, account Account, local string, socksAddr string) *Client {
+	t.Helper()
+
+	conn := r.dialSocksAt(t, account, local, socksAddr)
+	closed := make(chan struct{})
+	client := &Client{conn: conn, closed: closed, Closed: closed}
+	t.Cleanup(client.Close)
+
+	if _, err := conn.Write([]byte("GET /stream HTTP/1.0\r\nHost: origin\r\n\r\n")); err != nil {
+		t.Fatalf("socks5 request: %v", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear deadline: %v", err)
+	}
+
+	go func() {
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+	return client
+}
+
 func (r *Runtime) Connect(t *testing.T, account Account, local string) *Client {
 	t.Helper()
 
