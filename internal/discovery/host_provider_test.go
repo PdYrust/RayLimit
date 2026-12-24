@@ -247,3 +247,69 @@ func writeFakeProcProcess(t *testing.T, procRoot string, process fakeProcProcess
 		}
 	}
 }
+
+// --xray-binary is documented as the way to detect "a fork binary at a
+// non-standard path" and the Docker provider's own hint says to override
+// detection with it. A process whose executable is that path must be
+// discovered even though its name is not in the xray family, because that
+// is the whole point of the flag: a fork with an unusual name.
+func TestHostProviderDetectsForkViaBinaryOverride(t *testing.T) {
+	override := filepath.Join(t.TempDir(), "stealth-fork-amd64")
+	if err := os.WriteFile(override, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake fork binary: %v", err)
+	}
+	tempDir := t.TempDir()
+	writeFakeProcProcess(t, tempDir, fakeProcProcess{
+		pid:     1001,
+		comm:    "stealth-fork-am", // not an xray-family name (sanaei IS one)
+		exe:     override,
+		cmdline: []string{override, "run", "-c", "/etc/stealth/config.json"},
+	})
+
+	// Without the override the process is invisible.
+	plain, err := (HostProvider{procRoot: tempDir}).Discover(context.Background(), Request{})
+	if err != nil {
+		t.Fatalf("plain discover: %v", err)
+	}
+	if len(plain.Targets) != 0 {
+		t.Fatalf("a non-xray name must not match without the override, got %d targets", len(plain.Targets))
+	}
+
+	// With it, the process is found, and the reason says why.
+	withOverride, err := (HostProvider{procRoot: tempDir, binaryOverride: override}).Discover(context.Background(), Request{})
+	if err != nil {
+		t.Fatalf("discover with override: %v", err)
+	}
+	if len(withOverride.Targets) != 1 {
+		t.Fatalf("expected the fork to be discovered through --xray-binary, got %d targets", len(withOverride.Targets))
+	}
+	target := withOverride.Targets[0]
+	if target.HostProcess == nil || target.HostProcess.PID != 1001 {
+		t.Fatalf("unexpected target: %#v", target)
+	}
+	if target.Evidence == nil || target.Evidence.Confidence != DetectionConfidenceHigh {
+		t.Fatalf("an exact executable match is high confidence, got %#v", target.Evidence)
+	}
+	joined := strings.Join(target.Evidence.Reasons, "\n")
+	if !strings.Contains(joined, "--xray-binary") {
+		t.Fatalf("the reason must name the override so the operator can tell why it matched, got %q", joined)
+	}
+}
+
+// The override also matches a bare name, the way the CLI help says "path/name".
+func TestHostProviderBinaryOverrideMatchesBareName(t *testing.T) {
+	tempDir := t.TempDir()
+	writeFakeProcProcess(t, tempDir, fakeProcProcess{
+		pid:     2002,
+		comm:    "myfork",
+		exe:     "/opt/forks/myfork",
+		cmdline: []string{"/opt/forks/myfork", "run"},
+	})
+	result, err := (HostProvider{procRoot: tempDir, binaryOverride: "myfork"}).Discover(context.Background(), Request{})
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if len(result.Targets) != 1 {
+		t.Fatalf("expected a bare-name override to match the executable basename, got %d targets", len(result.Targets))
+	}
+}

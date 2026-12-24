@@ -19,11 +19,23 @@ const defaultProcRoot = "/proc"
 // HostProvider discovers Xray candidates from the local host process table.
 type HostProvider struct {
 	procRoot string
+	// binaryOverride, when set, also matches any process whose executable
+	// path or basename matches this value, even if its name is not in the
+	// xray family. It is what makes --xray-binary work for forks with
+	// non-standard names.
+	binaryOverride string
 }
 
 // NewHostProvider returns the default host process discovery provider.
 func NewHostProvider() HostProvider {
 	return HostProvider{procRoot: defaultProcRoot}
+}
+
+// NewHostProviderWithBinaryOverride returns a host discovery provider that
+// also recognises the binary named by override (a full path or a basename).
+// An empty override behaves like NewHostProvider.
+func NewHostProviderWithBinaryOverride(override string) HostProvider {
+	return HostProvider{procRoot: defaultProcRoot, binaryOverride: strings.TrimSpace(override)}
 }
 
 // NewDefaultService returns the default discovery service used by the CLI.
@@ -35,7 +47,13 @@ func NewDefaultService() Service {
 // the given container CLI for the Docker provider. An empty name uses the
 // default ("docker").
 func NewDefaultServiceWithContainerCLI(cli string) Service {
-	return NewService(NewHostProvider(), NewDockerProviderWithCLI(cli))
+	return NewDefaultServiceWithOverrides(cli, "")
+}
+
+// NewDefaultServiceWithOverrides returns the default discovery service using
+// the given container CLI and optional host-binary override (--xray-binary).
+func NewDefaultServiceWithOverrides(containerCLI string, binaryOverride string) Service {
+	return NewService(NewHostProviderWithBinaryOverride(binaryOverride), NewDockerProviderWithCLI(containerCLI))
 }
 
 func (p HostProvider) Name() string {
@@ -89,7 +107,7 @@ func (p HostProvider) Discover(ctx context.Context, _ Request) (ProviderResult, 
 			limitedEntries++
 		}
 
-		target, ok := targetFromProcessSnapshot(procRoot, snapshot)
+		target, ok := targetFromProcessSnapshot(procRoot, snapshot, p.binaryOverride)
 		if !ok {
 			continue
 		}
@@ -179,8 +197,8 @@ func pluralize(count int, singular, plural string) string {
 	return plural
 }
 
-func targetFromProcessSnapshot(procRoot string, snapshot processSnapshot) (RuntimeTarget, bool) {
-	evidence, ok := detectXrayProcess(snapshot)
+func targetFromProcessSnapshot(procRoot string, snapshot processSnapshot, binaryOverride string) (RuntimeTarget, bool) {
+	evidence, ok := detectXrayProcessWithOverride(snapshot, binaryOverride)
 	if !ok {
 		return RuntimeTarget{}, false
 	}
@@ -264,6 +282,10 @@ func resolveHostProcessConfigPaths(procRoot string, snapshot processSnapshot, co
 }
 
 func detectXrayProcess(snapshot processSnapshot) (DetectionEvidence, bool) {
+	return detectXrayProcessWithOverride(snapshot, "")
+}
+
+func detectXrayProcessWithOverride(snapshot processSnapshot, binaryOverride string) (DetectionEvidence, bool) {
 	reasons := make([]string, 0, 3)
 	confidence := DetectionConfidence("")
 
@@ -282,6 +304,11 @@ func detectXrayProcess(snapshot processSnapshot) (DetectionEvidence, bool) {
 		if confidence == "" {
 			confidence = DetectionConfidenceMedium
 		}
+	}
+
+	if reason, matched := matchBinaryOverride(snapshot, binaryOverride); matched {
+		reasons = append(reasons, reason)
+		confidence = DetectionConfidenceHigh
 	}
 
 	if len(reasons) == 0 {
@@ -448,4 +475,44 @@ func basenameOrEmpty(value string) string {
 	}
 
 	return filepath.Base(value)
+}
+
+// matchBinaryOverride reports whether a process's executable or argv[0]
+// matches the explicit --xray-binary value (full path or basename). A full
+// path must match exactly; a bare name matches the basename case-insensitively.
+// It is what lets a fork with a non-standard name be discovered.
+func matchBinaryOverride(snapshot processSnapshot, override string) (string, bool) {
+	override = strings.TrimSpace(override)
+	if override == "" {
+		return "", false
+	}
+	if isExplicitPath(override) {
+		cleaned := filepath.Clean(override)
+		if path := strings.TrimSpace(snapshot.ExecutablePath); path != "" && filepath.Clean(path) == cleaned {
+			return fmt.Sprintf("executable path %q matched --xray-binary", cleaned), true
+		}
+		if len(snapshot.CommandLine) > 0 && filepath.Clean(strings.TrimSpace(snapshot.CommandLine[0])) == cleaned {
+			return fmt.Sprintf("command executable %q matched --xray-binary", cleaned), true
+		}
+		return "", false
+	}
+	want := normalizeBinaryBasename(override)
+	if want == "" {
+		return "", false
+	}
+	if base := normalizeBinaryBasename(snapshot.ExecutablePath); base != "" && strings.EqualFold(base, want) {
+		return fmt.Sprintf("executable name %q matched --xray-binary", base), true
+	}
+	if len(snapshot.CommandLine) > 0 {
+		if base := normalizeBinaryBasename(snapshot.CommandLine[0]); base != "" && strings.EqualFold(base, want) {
+			return fmt.Sprintf("command name %q matched --xray-binary", base), true
+		}
+	}
+	return "", false
+}
+
+// isExplicitPath reports whether the value names a path rather than a bare
+// binary name.
+func isExplicitPath(value string) bool {
+	return strings.ContainsRune(value, '/')
 }

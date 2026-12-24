@@ -415,3 +415,76 @@ func describeAPIEndpoint(endpoint APIEndpoint) string {
 func isPermissionError(err error) bool {
 	return errors.Is(err, os.ErrPermission) || strings.Contains(strings.ToLower(err.Error()), "permission denied")
 }
+
+// InboundUsers asks Xray which users are configured on the inbound tag of the
+// runtime. It resolves the API endpoint exactly as session observation does,
+// so it works for host and container runtimes alike. It fails with
+// ErrInboundNotUserManager when the inbound's protocol has no user list.
+func (p XraySessionEvidenceProvider) InboundUsers(ctx context.Context, runtime SessionRuntime, inboundTag string) ([]string, error) {
+	if err := runtime.Validate(); err != nil {
+		return nil, err
+	}
+	target, err := p.resolveTarget(ctx, runtime)
+	if err != nil {
+		return nil, err
+	}
+	return p.queryInboundUsers(ctx, target, inboundTag)
+}
+
+// resolveTarget finds and enriches the one target a runtime refers to.
+func (p XraySessionEvidenceProvider) resolveTarget(ctx context.Context, runtime SessionRuntime) (RuntimeTarget, error) {
+	if p.Discoverer == nil {
+		return RuntimeTarget{}, errors.New("runtime discovery is not configured for Xray-backed evidence")
+	}
+	discoveryResult, err := p.Discoverer.Discover(ctx, Request{Sources: []DiscoverySource{runtime.Source}})
+	if err != nil {
+		return RuntimeTarget{}, fmt.Errorf("runtime discovery failed while resolving Xray-backed evidence: %w", err)
+	}
+	targets := matchRuntimeTargets(discoveryResult.Targets, runtime)
+	if len(targets) != 1 {
+		return RuntimeTarget{}, fmt.Errorf("expected exactly one discovered runtime target for the selected runtime, found %d", len(targets))
+	}
+	return p.apiDetector().EnrichTarget(ctx, targets[0])
+}
+
+// queryInboundUsers opens the API transport for the target and asks for the
+// inbound's users. It probes the same preferred endpoints session observation
+// uses, so host and container runtimes work the same way.
+func (p XraySessionEvidenceProvider) queryInboundUsers(ctx context.Context, target RuntimeTarget, inboundTag string) ([]string, error) {
+	if target.APICapability == nil {
+		return nil, errors.New("no Xray API capability metadata is available for the selected runtime")
+	}
+	if requiresHostReachableAPIEndpoints(target) && len(target.ReachableAPIEndpoints) == 0 && len(target.APIEndpoints) != 0 {
+		return nil, errors.New("Xray API capability was inferred, but no host-reachable endpoint mapping is available")
+	}
+	endpoints := orderedAPIEndpoints(preferredAPIEndpoints(target))
+	if len(endpoints) == 0 {
+		return nil, errors.New("Xray API capability was inferred, but no concrete API endpoint hint is available")
+	}
+
+	probe := p.endpointProbe()
+	var lastErr error
+	for _, endpoint := range endpoints {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := probe(ctx, endpoint); err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpointProbeIssue(endpoint, err).Message, err)
+			continue
+		}
+		server, queryRunner, err := xrayQueryTransport(target, endpoint, p.apiCommandRunner(), p.containerAPICommandRunner(), p.resolveTimeout(), p.XrayBinaryOverride)
+		if err != nil {
+			lastErr = fmt.Errorf("xray api transport setup for %s failed: %w", describeAPIEndpoint(endpoint), err)
+			continue
+		}
+		users, err := queryXrayInboundUsers(ctx, queryRunner, server, inboundTag)
+		if err != nil {
+			return nil, err
+		}
+		return users, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no reachable Xray API endpoint is available for the selected runtime")
+}

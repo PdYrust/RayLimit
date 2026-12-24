@@ -18,6 +18,9 @@ func stubAPIRunner(handler func(command string, args ...string) ([]byte, error))
 
 func TestQueryXrayOnlineUsersPlainTextSkipsEmptyEmailSegment(t *testing.T) {
 	runner := stubAPIRunner(func(command string, args ...string) ([]byte, error) {
+		if out, probe := rejectsAllFlag(command, args); probe {
+			return out, errNoAllFlag()
+		}
 		if command != "statsgetallonlineusers" {
 			t.Fatalf("unexpected command %q with args %#v", command, args)
 		}
@@ -111,6 +114,9 @@ func TestQueryXrayOnlineIPsJSONVerifiesNameAttribution(t *testing.T) {
 
 func TestQueryXrayOnlineUsersJSONFormStillParses(t *testing.T) {
 	runner := stubAPIRunner(func(command string, args ...string) ([]byte, error) {
+		if out, probe := rejectsAllFlag(command, args); probe {
+			return out, errNoAllFlag()
+		}
 		if command != "statsgetallonlineusers" {
 			t.Fatalf("unexpected command %q with args %#v", command, args)
 		}
@@ -144,6 +150,9 @@ func TestQueryXrayOnlineUsersEmptyOutputYieldsNoUsers(t *testing.T) {
 func TestQueryXraySessionsReportsStatsUserOnlineNotEnabledOnEmptyUsers(t *testing.T) {
 	endpoint := APIEndpoint{Name: "api", Network: EndpointNetworkTCP, Address: "127.0.0.1", Port: 10085}
 	runner := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		if out, probe := rejectsAllFlag(command, args); probe {
+			return out, errNoAllFlag()
+		}
 		if command != "statsgetallonlineusers" {
 			t.Fatalf("unexpected command %q with args %#v", command, args)
 		}
@@ -175,6 +184,9 @@ func TestQueryXraySessionsReportsStatsUserOnlineNotEnabledOnEmptyUsers(t *testin
 func TestQueryXraySessionsTreatsEmptyUsersAsNoSessionsWhenGateNotApplicable(t *testing.T) {
 	endpoint := APIEndpoint{Name: "api", Network: EndpointNetworkTCP, Address: "127.0.0.1", Port: 10085}
 	runner := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		if out, probe := rejectsAllFlag(command, args); probe {
+			return out, errNoAllFlag()
+		}
 		if command != "statsgetallonlineusers" {
 			t.Fatalf("unexpected command %q with args %#v", command, args)
 		}
@@ -201,5 +213,81 @@ func TestQueryXraySessionsTreatsEmptyUsersAsNoSessionsWhenGateNotApplicable(t *t
 		if evidence != nil {
 			t.Fatalf("[%s] expected no evidence for empty users, got %#v", name, evidence)
 		}
+	}
+}
+
+// Session observation must not spawn one xray process per online user.
+// With `-all`, Xray returns every online user and their IPs in a single
+// call. Falling back to per-user lookups is only for runtimes that do not
+// support `-all`.
+func TestQueryXraySessionsUsesOneCallWhenAllIsSupported(t *testing.T) {
+	var calls []string
+	runner := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		calls = append(calls, command+" "+strings.Join(args, " "))
+		if command == "statsonlineiplist" && len(args) == 1 && args[0] == "-all" {
+			return []byte(`{"users":[
+				{"email":"alice","ips":[{"ip":"203.0.113.10","lastSeen":1}]},
+				{"email":"bob","ips":[{"ip":"203.0.113.11","lastSeen":1},{"ip":"203.0.113.12","lastSeen":1}]}
+			]}`), nil
+		}
+		t.Fatalf("unexpected per-user call %q %v — observation must not be N+1 when -all works", command, args)
+		return nil, nil
+	}
+
+	evidence, err := queryXraySessions(context.Background(), testXrayEvidenceRuntime(),
+		APIEndpoint{Name: "api", Network: EndpointNetworkTCP, Address: "127.0.0.1", Port: 10085},
+		"127.0.0.1:10085", runner, nil)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected one API call, got %d: %q", len(calls), calls)
+	}
+	ips := make([]string, 0, len(evidence))
+	for _, item := range evidence {
+		ips = append(ips, item.Session.Client.IP)
+	}
+	want := []string{"203.0.113.10", "203.0.113.11", "203.0.113.12"}
+	if !reflect.DeepEqual(ips, want) {
+		t.Fatalf("client IPs = %q, want %q", ips, want)
+	}
+	// The session id still encodes user|ip so RestrictToUsers keeps working.
+	if !IsXrayOnlineIPSessionID(evidence[0].Session.ID) || evidence[0].Session.ID != xrayOnlineIPSessionID("alice", "203.0.113.10") {
+		t.Fatalf("unexpected session id %q", evidence[0].Session.ID)
+	}
+}
+
+// Runtimes without `-all` (older Xray builds or forks) must still work via
+// the per-user fallback instead of failing.
+func TestQueryXraySessionsFallsBackWhenAllIsUnsupported(t *testing.T) {
+	var calls []string
+	runner := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		calls = append(calls, command+" "+strings.Join(args, " "))
+		if command == "statsonlineiplist" && len(args) == 1 && args[0] == "-all" {
+			return nil, newXraySessionQueryError(SessionEvidenceIssueUnavailable,
+				`Xray API command "statsonlineiplist" failed against 127.0.0.1:10085: flag provided but not defined: -all`)
+		}
+		switch command {
+		case "statsgetallonlineusers":
+			return []byte(`{"users":["user>>>alice>>>online"]}`), nil
+		case "statsonlineiplist":
+			return []byte(`{"name":"user>>>alice>>>online","ips":{"203.0.113.10":1}}`), nil
+		default:
+			t.Fatalf("unexpected command %q %v", command, args)
+			return nil, nil
+		}
+	}
+
+	evidence, err := queryXraySessions(context.Background(), testXrayEvidenceRuntime(),
+		APIEndpoint{Name: "api", Network: EndpointNetworkTCP, Address: "127.0.0.1", Port: 10085},
+		"127.0.0.1:10085", runner, nil)
+	if err != nil {
+		t.Fatalf("expected the per-user fallback to succeed, got %v", err)
+	}
+	if len(evidence) != 1 || evidence[0].Session.Client.IP != "203.0.113.10" {
+		t.Fatalf("unexpected evidence: %+v", evidence)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected -all, then online users, then per-user IPs (3 calls), got %d: %q", len(calls), calls)
 	}
 }

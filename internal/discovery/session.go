@@ -35,6 +35,28 @@ type SessionRuntime struct {
 	Name        string          `json:"name,omitempty"`
 	HostPID     int             `json:"host_pid,omitempty"`
 	ContainerID string          `json:"container_id,omitempty"`
+	// Instance identifies the runtime across restarts: the executable path
+	// for a host process, the container id for a container. A PID changes on
+	// every restart, so anything that has to recognise previously applied
+	// state (class ids, owner keys) must be derived from Instance instead.
+	Instance string `json:"instance,omitempty"`
+	// SocketMark is the streamSettings.sockopt.mark the runtime's inbounds
+	// share, when known. Shaping keys on it so a shared baseline can be
+	// scoped to this runtime instead of the whole device.
+	SocketMark uint32 `json:"socket_mark,omitempty"`
+}
+
+// StableKey returns the restart-stable identity of the runtime, falling back
+// to the process id when no better identity is known. It is the only runtime
+// attribute that shaping keys may depend on.
+func (r SessionRuntime) StableKey() string {
+	if instance := strings.TrimSpace(r.Instance); instance != "" {
+		return instance
+	}
+	if containerID := strings.TrimSpace(r.ContainerID); containerID != "" {
+		return containerID
+	}
+	return fmt.Sprintf("pid:%d", r.HostPID)
 }
 
 // Validate checks that a runtime association is internally consistent.
@@ -105,11 +127,18 @@ func SessionRuntimeFromTarget(target RuntimeTarget) (SessionRuntime, error) {
 		Name:   strings.TrimSpace(target.Identity.Name),
 	}
 
+	if target.APICapability != nil {
+		runtime.SocketMark = target.APICapability.SocketMark
+	}
+
 	switch target.Source {
 	case DiscoverySourceHostProcess:
 		runtime.HostPID = target.HostProcess.PID
+		// The executable path survives a restart; the PID does not.
+		runtime.Instance = strings.TrimSpace(target.HostProcess.ExecutablePath)
 	case DiscoverySourceDockerContainer:
 		runtime.ContainerID = strings.TrimSpace(target.DockerContainer.ID)
+		runtime.Instance = runtime.ContainerID
 	}
 
 	if err := runtime.Validate(); err != nil {
@@ -141,4 +170,17 @@ func (c SessionClient) Validate() error {
 type SessionRoute struct {
 	InboundTag  string `json:"inbound_tag,omitempty"`
 	OutboundTag string `json:"outbound_tag,omitempty"`
+}
+
+// LegacyStableKey returns the runtime key RayLimit used before restart-stable
+// keys existed. Older builds joined the process id and the container id as
+// two separate trailing parts of every shaping key, so the key a limit applied
+// by an older build lives under is "<pid>|<container-id>". It only exists so
+// such limits can still be found and removed after an upgrade; new state must
+// never be keyed on it.
+func (r SessionRuntime) LegacyStableKey() string {
+	return strings.Join([]string{
+		fmt.Sprintf("%d", r.HostPID),
+		strings.TrimSpace(r.ContainerID),
+	}, "|")
 }

@@ -546,7 +546,10 @@ func TestAPICapabilityDetectorDetectsAPIFromDockerConfigHints(t *testing.T) {
 		},
 	}
 
-	enriched, err := NewAPICapabilityDetectorWithContainerCLI("docker").EnrichTarget(context.Background(), target)
+	enriched, err := // A stub inspect keeps this off the host's container runtime.
+		NewAPICapabilityDetectorWithContainerCLI("docker", WithDockerInspect(func(context.Context, []string) (map[string]dockerContainerInspect, error) {
+			return map[string]dockerContainerInspect{}, nil
+		})).EnrichTarget(context.Background(), target)
 	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)
 	}
@@ -647,5 +650,85 @@ func TestAPICapabilityDetectorAcceptsStatsUserOnlineServiceCaseInsensitively(t *
 	}
 	if enriched.APICapability.StatsUserOnline == nil || !*enriched.APICapability.StatsUserOnline {
 		t.Fatalf("expected StatsUserOnline to be observed as enabled, got %#v", enriched.APICapability)
+	}
+}
+
+// `--ip all` can be scoped to one runtime only through the socket mark the
+// inbounds share. EnrichTarget must read it from the config, and must not
+// pretend a mark is usable when the inbounds disagree.
+func TestEnrichTargetReadsSharedInboundSocketMark(t *testing.T) {
+	cases := map[string]struct {
+		config string
+		want   uint32
+		reason string
+	}{
+		"one mark on every inbound": {
+			config: `{"inbounds":[
+				{"tag":"a","listen":"127.0.0.1","port":1080,"streamSettings":{"sockopt":{"mark":255}}},
+				{"tag":"b","listen":"127.0.0.1","port":1081,"streamSettings":{"sockopt":{"mark":255}}}]}`,
+			want:   255,
+			reason: "share one",
+		},
+		"no inbound has a mark": {
+			config: `{"inbounds":[{"tag":"a","listen":"127.0.0.1","port":1080}]}`,
+			want:   0,
+			reason: "no client inbound carries",
+		},
+		"inbounds disagree": {
+			config: `{"inbounds":[
+				{"tag":"a","listen":"127.0.0.1","port":1080,"streamSettings":{"sockopt":{"mark":255}}},
+				{"tag":"b","listen":"127.0.0.1","port":1081,"streamSettings":{"sockopt":{"mark":254}}}]}`,
+			want:   0,
+			reason: "do not share",
+		},
+		"one inbound lacks the mark": {
+			config: `{"inbounds":[
+				{"tag":"a","listen":"127.0.0.1","port":1080,"streamSettings":{"sockopt":{"mark":255}}},
+				{"tag":"b","listen":"127.0.0.1","port":1081}]}`,
+			want:   0,
+			reason: "do not share",
+		},
+		// The API inbound carries no client traffic, so it is exempt: an
+		// unmarked API inbound must not block an otherwise consistent mark.
+		"only the api inbound lacks the mark": {
+			config: `{"api":{"tag":"api","services":["StatsService"]},"inbounds":[
+				{"tag":"api","listen":"127.0.0.1","port":10085},
+				{"tag":"a","listen":"127.0.0.1","port":1080,"streamSettings":{"sockopt":{"mark":255}}}]}`,
+			want:   255,
+			reason: "share one",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			configPath := writeXrayAPIConfig(t, tc.config)
+			enriched, err := (APICapabilityDetector{}).EnrichTarget(context.Background(), testXrayEvidenceTarget(t, configPath))
+			if err != nil {
+				t.Fatalf("enrich: %v", err)
+			}
+			if enriched.APICapability == nil || enriched.APICapability.SocketMark != tc.want {
+				t.Fatalf("socket mark = %d, want %d (%#v)", enriched.APICapability.SocketMark, tc.want, enriched.APICapability)
+			}
+			if !strings.Contains(enriched.APICapability.SocketMarkReason, tc.reason) {
+				t.Fatalf("reason %q must mention %q", enriched.APICapability.SocketMarkReason, tc.reason)
+			}
+		})
+	}
+}
+
+// The session runtime is what the tc planner keys on, so the mark has to make
+// it from the target into the runtime unchanged.
+func TestSessionRuntimeFromTargetCarriesSocketMark(t *testing.T) {
+	target := RuntimeTarget{
+		Source:        DiscoverySourceHostProcess,
+		Identity:      RuntimeIdentity{Name: "xray", Binary: "xray"},
+		HostProcess:   &HostProcessCandidate{PID: 1, ExecutablePath: "/usr/local/bin/xray"},
+		APICapability: &APICapability{Status: APICapabilityStatusLikelyConfigured, SocketMark: 255},
+	}
+	runtime, err := SessionRuntimeFromTarget(target)
+	if err != nil {
+		t.Fatalf("runtime from target: %v", err)
+	}
+	if runtime.SocketMark != 255 {
+		t.Fatalf("runtime socket mark = %d, want 255", runtime.SocketMark)
 	}
 }

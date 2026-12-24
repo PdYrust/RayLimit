@@ -233,7 +233,145 @@ func resolveContainerXrayBinary(target RuntimeTarget, override string) string {
 	return "xray"
 }
 
+// queryXraySessions returns one piece of evidence per (online user, client
+// IP). It asks Xray once, with `statsonlineiplist -all`, which returns every
+// online user together; one process per online user used to be spawned here,
+// which made the query take seconds on a busy runtime. Runtimes that do not
+// know `-all` are served by the per-user path.
 func queryXraySessions(
+	ctx context.Context,
+	runtime SessionRuntime,
+	endpoint APIEndpoint,
+	server string,
+	runner func(ctx context.Context, command string, args ...string) ([]byte, error),
+	statsUserOnline *bool,
+) ([]SessionEvidence, error) {
+	online, err := queryXrayAllOnlineIPs(ctx, runner, server)
+	if err != nil {
+		if !xrayRejectedAllFlag(err) {
+			return nil, err
+		}
+		return queryXraySessionsPerUser(ctx, runtime, endpoint, server, runner, statsUserOnline)
+	}
+	if len(online) == 0 {
+		if err := statsUserOnlineGateErr(statsUserOnline, server); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	evidence := make([]SessionEvidence, 0, len(online))
+	for _, entry := range online {
+		for _, ip := range entry.IPs {
+			evidence = append(evidence, xrayOnlineIPSessionEvidence(runtime, endpoint, entry.Email, ip))
+		}
+	}
+	sortSessionEvidence(evidence)
+	return evidence, nil
+}
+
+// xrayOnlineIPs is one online user and the client IPs Xray lists for them.
+type xrayOnlineIPs struct {
+	Email string
+	IPs   []string
+}
+
+// queryXrayAllOnlineIPs asks Xray for every online user with their IPs in one
+// call and normalises the result to bare emails and IPs.
+func queryXrayAllOnlineIPs(ctx context.Context, runner func(context.Context, string, ...string) ([]byte, error), server string) ([]xrayOnlineIPs, error) {
+	output, err := runner(ctx, "statsonlineiplist", "-all")
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Users []struct {
+			Email string `json:"email"`
+			IPs   []struct {
+				IP string `json:"ip"`
+			} `json:"ips"`
+		} `json:"users"`
+	}
+	if err := json.Unmarshal(output, &response); err != nil {
+		return nil, newXraySessionQueryError(
+			SessionEvidenceIssueInsufficient,
+			"Xray API endpoint %s returned an invalid all-online response: %v",
+			server,
+			err,
+		)
+	}
+
+	online := make([]xrayOnlineIPs, 0, len(response.Users))
+	seenUser := make(map[string]struct{}, len(response.Users))
+	for _, user := range response.Users {
+		email := xrayWireRecordEmailOrBare(user.Email)
+		if email == "" {
+			continue
+		}
+		if _, ok := seenUser[email]; ok {
+			continue
+		}
+		seenUser[email] = struct{}{}
+		ips := make([]string, 0, len(user.IPs))
+		seenIP := make(map[string]struct{}, len(user.IPs))
+		for _, entry := range user.IPs {
+			normalized := normalizeXrayClientIP(entry.IP)
+			if normalized == "" {
+				continue
+			}
+			if _, ok := seenIP[normalized]; ok {
+				continue
+			}
+			seenIP[normalized] = struct{}{}
+			ips = append(ips, normalized)
+		}
+		sort.Strings(ips)
+		online = append(online, xrayOnlineIPs{Email: email, IPs: ips})
+	}
+	sort.Slice(online, func(i, j int) bool { return online[i].Email < online[j].Email })
+	return online, nil
+}
+
+// xrayWireRecordEmailOrBare accepts either a bare email or a ">>>"-delimited
+// stats record and returns the email segment.
+func xrayWireRecordEmailOrBare(value string) string {
+	email, _ := xrayWireRecordEmail(value)
+	return email
+}
+
+// statsUserOnlineGateErr returns the not-enabled error when the fork's
+// StatsUserOnline service is off, or nil.
+func statsUserOnlineGateErr(statsUserOnline *bool, server string) error {
+	if statsUserOnline != nil && !*statsUserOnline {
+		return newXraySessionQueryError(
+			SessionEvidenceIssueStatsUserOnlineNotEnabled,
+			"Xray API endpoint %s returned no online users because the %q service is not enabled; add %q to the Xray config \"api.services\" array and restart Xray to enable live online-user evidence",
+			server,
+			statsUserOnlineServiceName,
+			statsUserOnlineServiceName,
+		)
+	}
+	return nil
+}
+
+// xrayRejectedAllFlag reports whether a failure of `statsonlineiplist -all`
+// means the runtime does not know the flag, as opposed to the API being
+// unreachable. Only the former may fall back to per-user lookups; an
+// unreachable API must stay an error.
+func xrayRejectedAllFlag(err error) bool {
+	queryErr, ok := err.(xraySessionQueryError)
+	if !ok {
+		return false
+	}
+	lower := strings.ToLower(queryErr.Message)
+	return strings.Contains(lower, "flag provided but not defined") ||
+		strings.Contains(lower, "unknown flag") ||
+		strings.Contains(lower, "unknown shorthand") ||
+		strings.Contains(lower, "flag needs an argument") ||
+		strings.Contains(lower, "-all")
+}
+
+// queryXraySessionsPerUser is the per-user path for runtimes without `-all`.
+func queryXraySessionsPerUser(
 	ctx context.Context,
 	runtime SessionRuntime,
 	endpoint APIEndpoint,
@@ -246,14 +384,8 @@ func queryXraySessions(
 		return nil, err
 	}
 	if len(users) == 0 {
-		if statsUserOnline != nil && !*statsUserOnline {
-			return nil, newXraySessionQueryError(
-				SessionEvidenceIssueStatsUserOnlineNotEnabled,
-				"Xray API endpoint %s returned no online users because the %q service is not enabled; add %q to the Xray config \"api.services\" array and restart Xray to enable live online-user evidence",
-				server,
-				statsUserOnlineServiceName,
-				statsUserOnlineServiceName,
-			)
+		if err := statsUserOnlineGateErr(statsUserOnline, server); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -262,48 +394,71 @@ func queryXraySessions(
 	for _, user := range users {
 		ips, err := queryXrayOnlineIPs(ctx, runner, server, user)
 		if err != nil {
+			if isXrayUserGoneError(err) {
+				// The user disconnected between the two API calls: the
+				// online map is gone, so there is nothing to observe for
+				// this user. Other users are unaffected.
+				continue
+			}
 			return nil, err
 		}
 		if len(ips) == 0 {
-			return nil, newXraySessionQueryError(
-				SessionEvidenceIssueInsufficient,
-				"Xray StatsService reported online user %q at %s, but no live client IP evidence was returned",
-				user,
-				server,
-			)
+			// Xray removes the IPs before it drops the map, so a user
+			// listed a moment ago can now be empty. Treat it as offline
+			// rather than failing every other online user.
+			continue
 		}
-
 		for _, ip := range ips {
-			evidence = append(evidence, SessionEvidence{
-				Runtime: runtime,
-				Session: Session{
-					ID:      xrayOnlineIPSessionID(user, ip),
-					Runtime: runtime,
-					Client: SessionClient{
-						IP: ip,
-					},
-				},
-				Confidence: SessionEvidenceConfidenceHigh,
-				Note:       fmt.Sprintf("observed via Xray StatsService online IP query through API endpoint %s", describeAPIEndpoint(endpoint)),
-			})
+			evidence = append(evidence, xrayOnlineIPSessionEvidence(runtime, endpoint, user, ip))
 		}
 	}
+	sortSessionEvidence(evidence)
+	return evidence, nil
+}
 
+func xrayOnlineIPSessionEvidence(runtime SessionRuntime, endpoint APIEndpoint, user string, ip string) SessionEvidence {
+	return SessionEvidence{
+		Runtime: runtime,
+		Session: Session{
+			ID:      xrayOnlineIPSessionID(user, ip),
+			Runtime: runtime,
+			Client: SessionClient{
+				IP: ip,
+			},
+		},
+		Confidence: SessionEvidenceConfidenceHigh,
+		Note:       fmt.Sprintf("observed via Xray StatsService online IP query through API endpoint %s", describeAPIEndpoint(endpoint)),
+	}
+}
+
+func sortSessionEvidence(evidence []SessionEvidence) {
 	sort.SliceStable(evidence, func(i, j int) bool {
-		left := evidence[i]
-		right := evidence[j]
 		leftKey := strings.Join([]string{
-			strings.TrimSpace(left.Session.ID),
-			strings.TrimSpace(left.Session.Client.IP),
+			strings.TrimSpace(evidence[i].Session.ID),
+			strings.TrimSpace(evidence[i].Session.Client.IP),
 		}, "|")
 		rightKey := strings.Join([]string{
-			strings.TrimSpace(right.Session.ID),
-			strings.TrimSpace(right.Session.Client.IP),
+			strings.TrimSpace(evidence[j].Session.ID),
+			strings.TrimSpace(evidence[j].Session.Client.IP),
 		}, "|")
 		return leftKey < rightKey
 	})
+}
 
-	return evidence, nil
+// isXrayUserGoneError reports whether a statsonlineiplist failure means the
+// requested user's online map no longer exists, which happens when the user
+// disconnects between the statsgetallonlineusers and statsonlineiplist calls.
+// Xray answers that case with a gRPC NotFound status. Any other failure, such
+// as an unreachable API or a permission problem, is a real error and must not
+// be mistaken for a user that simply left.
+func isXrayUserGoneError(err error) bool {
+	queryErr, ok := err.(xraySessionQueryError)
+	if !ok || queryErr.Code != SessionEvidenceIssueUnavailable {
+		return false
+	}
+
+	return strings.Contains(queryErr.Message, "code = NotFound") &&
+		strings.Contains(queryErr.Message, "not found")
 }
 
 func defaultXrayAPICommandRunner(ctx context.Context, binary string, server string, timeout time.Duration, command string, args ...string) ([]byte, error) {
@@ -519,7 +674,16 @@ func queryXrayOnlineUsers(ctx context.Context, runner func(context.Context, stri
 
 	users := make([]string, 0, len(rawUsers))
 	seen := make(map[string]struct{}, len(rawUsers))
-	for _, user := range rawUsers {
+	for _, record := range rawUsers {
+		// Xray reports each online user as a ">>>"-delimited stats name such
+		// as "user>>>alice>>>online" in both its JSON and plain-text forms.
+		// Only the email segment identifies the user for statsonlineiplist;
+		// passing the whole record would make Xray look up a name that does
+		// not exist and fail the query with NotFound.
+		user, ok := xrayWireRecordEmail(record)
+		if !ok {
+			continue
+		}
 		user = strings.TrimSpace(user)
 		if user == "" {
 			continue
@@ -769,4 +933,58 @@ func sessionQueryErrorCode(err error) (SessionEvidenceIssueCode, bool) {
 	}
 
 	return "", false
+}
+
+type xrayInboundUsersResponse struct {
+	Users []struct {
+		Email string `json:"email"`
+	} `json:"users"`
+}
+
+// ErrInboundNotUserManager reports that Xray cannot list the users of an
+// inbound because its protocol does not keep a user list (SOCKS and dokodemo
+// are examples). A per-inbound limit needs that list, so the caller must say
+// so instead of silently limiting nobody.
+var ErrInboundNotUserManager = errors.New("xray inbound protocol does not expose a user list")
+
+// queryXrayInboundUsers asks Xray which users are configured on one inbound
+// tag. It is what makes "limit every user of inbound X" possible: the online
+// IP evidence is keyed by user, not by inbound, so the inbound's user list is
+// the only way to tell which online IPs came in through it.
+func queryXrayInboundUsers(ctx context.Context, runner func(context.Context, string, ...string) ([]byte, error), server string, inboundTag string) ([]string, error) {
+	output, err := runner(ctx, "inbounduser", "-tag="+inboundTag)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not a usermanager") {
+			return nil, fmt.Errorf("%w: inbound %q", ErrInboundNotUserManager, inboundTag)
+		}
+		return nil, err
+	}
+
+	var response xrayInboundUsersResponse
+	if err := json.Unmarshal(output, &response); err != nil {
+		return nil, newXraySessionQueryError(
+			SessionEvidenceIssueInsufficient,
+			"Xray API endpoint %s returned an invalid inbound-user response for %q: %v",
+			server,
+			inboundTag,
+			err,
+		)
+	}
+
+	users := make([]string, 0, len(response.Users))
+	seen := make(map[string]struct{}, len(response.Users))
+	for _, user := range response.Users {
+		email := strings.TrimSpace(user.Email)
+		if email == "" {
+			continue
+		}
+		if _, ok := seen[email]; ok {
+			continue
+		}
+		seen[email] = struct{}{}
+		users = append(users, email)
+	}
+	sort.Strings(users)
+
+	return users, nil
 }

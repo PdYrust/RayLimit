@@ -212,6 +212,14 @@ type APICapability struct {
 	// did not include StatsUserOnline. Online-user queries on the Sanaei fork
 	// require this service to be enabled.
 	StatsUserOnline *bool `json:"stats_user_online,omitempty"`
+	// SocketMark is the streamSettings.sockopt.mark shared by every inbound
+	// of the runtime, when there is one. It lets `--ip all` classify exactly
+	// this runtime's packets with a tc fw filter instead of a matchall that
+	// would shape the whole device. Zero means no usable mark: absent, zero,
+	// or inconsistent across inbounds (see SocketMarkReason).
+	SocketMark uint32 `json:"socket_mark,omitempty"`
+	// SocketMarkReason explains why SocketMark is or is not usable.
+	SocketMarkReason string `json:"socket_mark_reason,omitempty"`
 }
 
 // Validate checks that the API capability payload is internally consistent.

@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+// errNoAllFlag is what a runtime without `statsonlineiplist -all` answers.
+// The fork and older builds are modelled as such, so these tests exercise the
+// per-user fallback explicitly instead of by accident.
+func errNoAllFlag() error {
+	return newXraySessionQueryError(SessionEvidenceIssueUnavailable,
+		`Xray API command "statsonlineiplist" failed against 127.0.0.1:10085: flag provided but not defined: -all`)
+}
+
 // hostAPITarget builds a host RuntimeTarget that carries an executable path and
 // a readable API config, so the evidence provider's detection -> enrich ->
 // query path can run fully in-process.
@@ -65,11 +73,11 @@ func TestForkBinaryHostPlainTextEndToEndYieldsFourSessions(t *testing.T) {
 	provider.RunAPICommand = func(_ context.Context, binary string, _ string, _ time.Duration, command string, args ...string) ([]byte, error) {
 		queriedBinary = binary
 		switch command {
-		case "statsgetallonlineusers":
-			// Three records; the middle one has an empty email segment and must
-			// be skipped, leaving user-a and user-c.
-			return []byte("user>>>user-a>>>online\nuser>>>>>>online\nuser>>>user-c>>>online\n"), nil
 		case "statsonlineiplist":
+			// The fork has no -all; the per-user path is the one under test.
+			if len(args) == 1 && args[0] == "-all" {
+				return nil, errNoAllFlag()
+			}
 			switch args[len(args)-1] {
 			case "user-a":
 				return []byte("user>>>user-a>>>online>>>203.0.113.10\nuser>>>user-a>>>online>>>203.0.113.11\n"), nil
@@ -79,6 +87,10 @@ func TestForkBinaryHostPlainTextEndToEndYieldsFourSessions(t *testing.T) {
 				t.Fatalf("unexpected statsonlineiplist email %#v", args)
 				return nil, nil
 			}
+		case "statsgetallonlineusers":
+			// Three records; the middle one has an empty email segment and must
+			// be skipped, leaving user-a and user-c.
+			return []byte("user>>>user-a>>>online\nuser>>>>>>online\nuser>>>user-c>>>online\n"), nil
 		default:
 			t.Fatalf("unexpected command %q", command)
 			return nil, nil
@@ -173,13 +185,17 @@ func TestVanillaXrayJSONEndToEndRegression(t *testing.T) {
 	provider.ProbeEndpoint = func(context.Context, APIEndpoint) error { return nil }
 
 	var queriedBinary string
-	provider.RunAPICommand = func(_ context.Context, binary string, _ string, _ time.Duration, command string, _ ...string) ([]byte, error) {
+	provider.RunAPICommand = func(_ context.Context, binary string, _ string, _ time.Duration, command string, args ...string) ([]byte, error) {
 		queriedBinary = binary
 		switch command {
+		case "statsonlineiplist":
+			// An older build without -all; the per-user path is under test.
+			if len(args) == 1 && args[0] == "-all" {
+				return nil, errNoAllFlag()
+			}
+			return []byte(`{"name":"user>>>user-a>>>online","ips":{"203.0.113.10":1710000000}}`), nil
 		case "statsgetallonlineusers":
 			return []byte(`{"users":["user-a"]}`), nil
-		case "statsonlineiplist":
-			return []byte(`{"name":"user>>>user-a>>>online","ips":{"203.0.113.10":1710000000}}`), nil
 		default:
 			t.Fatalf("unexpected command %q", command)
 			return nil, nil
@@ -209,12 +225,22 @@ func TestVanillaXrayJSONEndToEndRegression(t *testing.T) {
 // reported as a genuine no-sessions outcome.
 func TestStatsUserOnlineNotEnabledSurfacesTypedError(t *testing.T) {
 	endpoint := APIEndpoint{Name: "api", Network: EndpointNetworkTCP, Address: "127.0.0.1", Port: 10085}
-	runner := func(_ context.Context, command string, _ ...string) ([]byte, error) {
-		if command != "statsgetallonlineusers" {
+	runner := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		switch command {
+		case "statsonlineiplist":
+			// The fork has no -all; the per-user path is the one under test.
+			if len(args) == 1 && args[0] == "-all" {
+				return nil, errNoAllFlag()
+			}
+			t.Fatalf("unexpected per-user call %q %v", command, args)
+			return nil, nil
+		case "statsgetallonlineusers":
+			// Plain-text empty result while the service-presence gate is disabled.
+			return []byte("   \n"), nil
+		default:
 			t.Fatalf("unexpected command %q", command)
+			return nil, nil
 		}
-		// Plain-text empty result while the service-presence gate is disabled.
-		return []byte("   \n"), nil
 	}
 
 	statsUserOnlineDisabled := false
@@ -253,11 +279,16 @@ func TestXrayBinaryOverrideTakesPrecedenceOverDetection(t *testing.T) {
 	provider.ProbeEndpoint = func(context.Context, APIEndpoint) error { return nil }
 
 	var queriedBinary string
-	provider.RunAPICommand = func(_ context.Context, binary string, _ string, _ time.Duration, command string, _ ...string) ([]byte, error) {
+	provider.RunAPICommand = func(_ context.Context, binary string, _ string, _ time.Duration, command string, args ...string) ([]byte, error) {
 		queriedBinary = binary
 		switch command {
-		case "statsgetallonlineusers":
-			return []byte(`{"users":[]}`), nil
+		case "statsonlineiplist":
+			// A vanilla runtime with nobody online; one -all call answers it.
+			if len(args) == 1 && args[0] == "-all" {
+				return []byte(`{"users":[]}`), nil
+			}
+			t.Fatalf("unexpected per-user call %q %v", command, args)
+			return nil, nil
 		default:
 			t.Fatalf("unexpected command %q", command)
 			return nil, nil
@@ -270,4 +301,15 @@ func TestXrayBinaryOverrideTakesPrecedenceOverDetection(t *testing.T) {
 	if queriedBinary != override {
 		t.Fatalf("expected the override binary %q to be queried, got %q", override, queriedBinary)
 	}
+}
+
+// rejectsAllFlag answers a `statsonlineiplist -all` probe the way a runtime
+// without the flag does, and reports whether the call was that probe. Stubs
+// for older builds and the fork start their runner with it, so the per-user
+// path is what gets exercised, as it is on those runtimes.
+func rejectsAllFlag(command string, args []string) ([]byte, bool) {
+	if command == "statsonlineiplist" && len(args) == 1 && args[0] == "-all" {
+		return nil, true
+	}
+	return nil, false
 }

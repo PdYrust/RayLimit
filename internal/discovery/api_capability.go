@@ -30,16 +30,22 @@ type APICapabilityDetector struct {
 
 type apiCapabilityState struct {
 	sawReadableConfig bool
-	hadConfigIssues   bool
-	apiServices       bool
-	statsUserOnline   bool
-	apiTags           map[string]struct{}
-	endpointsByTag    map[string][]APIEndpoint
-	directAPIInbound  bool
-	routedAPIInbound  bool
-	permissionDenied  []string
-	missingPaths      []string
-	incompletePaths   []string
+	// socketMark is the single non-zero inbound sockopt.mark, if every
+	// inbound agrees on one. socketMarkReason explains the outcome.
+	socketMark       uint32
+	socketMarkSeen   bool
+	socketMarkMixed  bool
+	socketMarkReason string
+	hadConfigIssues  bool
+	apiServices      bool
+	statsUserOnline  bool
+	apiTags          map[string]struct{}
+	endpointsByTag   map[string][]APIEndpoint
+	directAPIInbound bool
+	routedAPIInbound bool
+	permissionDenied []string
+	missingPaths     []string
+	incompletePaths  []string
 }
 
 type xrayConfigDocument struct {
@@ -97,13 +103,40 @@ type xrayRoutingRule struct {
 // NewAPICapabilityDetectorWithContainerCLI returns an API capability detector
 // that inspects containers through the given container CLI (for example
 // "podman"). An empty name uses the default ("docker").
-func NewAPICapabilityDetectorWithContainerCLI(cli string) APICapabilityDetector {
-	return APICapabilityDetector{
+// APICapabilityDetectorOption customises a detector at construction time.
+type APICapabilityDetectorOption func(*APICapabilityDetector)
+
+// WithDockerInspect replaces how the detector reads container details. It
+// exists so tests can exercise the container path without a container
+// runtime; production code leaves it unset and the real CLI is used.
+func WithDockerInspect(inspect dockerInspectFunc) APICapabilityDetectorOption {
+	return func(d *APICapabilityDetector) { d.inspectDocker = inspect }
+}
+
+// WithoutDockerInspect makes the detector behave as if no container runtime
+// is reachable: container details are simply unavailable, so no published
+// port mappings are found. Configuration files are still read from disk.
+// It lets tests that need the real enrichment logic run on a host with or
+// without a container runtime and get the same answer.
+func WithoutDockerInspect() APICapabilityDetectorOption {
+	return WithDockerInspect(func(context.Context, []string) (map[string]dockerContainerInspect, error) {
+		return map[string]dockerContainerInspect{}, nil
+	})
+}
+
+func NewAPICapabilityDetectorWithContainerCLI(cli string, opts ...APICapabilityDetectorOption) APICapabilityDetector {
+	detector := APICapabilityDetector{
 		containerCLI: normalizeContainerCLI(cli),
 		readFile:     os.ReadFile,
 		readDir:      os.ReadDir,
 		statPath:     os.Stat,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&detector)
+		}
+	}
+	return detector
 }
 
 // EnrichTargets annotates runtime targets with conservative API capability hints.
@@ -158,10 +191,12 @@ func (d APICapabilityDetector) EnrichTarget(ctx context.Context, target RuntimeT
 				}
 
 				target.APICapability = &APICapability{
-					Status:          buildAPICapabilityStatus(state),
-					Reason:          buildAPICapabilityReason(state),
-					Limitation:      buildAPICapabilityLimitation(state),
-					StatsUserOnline: buildStatsUserOnlineState(state),
+					Status:           buildAPICapabilityStatus(state),
+					Reason:           buildAPICapabilityReason(state),
+					Limitation:       buildAPICapabilityLimitation(state),
+					StatsUserOnline:  buildStatsUserOnlineState(state),
+					SocketMark:       state.socketMark,
+					SocketMarkReason: state.socketMarkReason,
 				}
 
 				if len(target.APIEndpoints) == 0 {
@@ -282,6 +317,11 @@ func (d APICapabilityDetector) inspectConfigFile(ctx context.Context, filePath s
 
 	state.sawReadableConfig = true
 
+	// The socket mark must be collected from every inbound, including the
+	// ones without a tag or a usable endpoint, because a single unmarked
+	// inbound would let that inbound's traffic escape the `--ip all` filter.
+	observeInboundSocketMarks(&document, state)
+
 	if document.API != nil && len(document.API.Services) > 0 {
 		state.apiServices = true
 
@@ -340,6 +380,64 @@ func (d APICapabilityDetector) inspectConfigFile(ctx context.Context, filePath s
 	}
 
 	return nil
+}
+
+// observeInboundSocketMarks records the sockopt.mark shared by the runtime's
+// inbounds. Only one consistent non-zero mark across all inbounds is usable.
+func observeInboundSocketMarks(document *xrayConfigDocument, state *apiCapabilityState) {
+	// The API inbound (the one tagged api.tag, or routed to the api tag)
+	// carries only local control traffic and never a client's bytes, so it
+	// is left out: an unmarked API inbound must not block the baseline.
+	apiTags := make(map[string]struct{})
+	if document.API != nil {
+		if tag := strings.TrimSpace(document.API.Tag); tag != "" {
+			apiTags[tag] = struct{}{}
+		}
+	}
+	if document.Routing != nil {
+		for _, rule := range document.Routing.Rules {
+			if _, ok := apiTags[strings.TrimSpace(rule.OutboundTag)]; !ok {
+				continue
+			}
+			for _, tag := range rule.InboundTags {
+				apiTags[strings.TrimSpace(tag)] = struct{}{}
+			}
+		}
+	}
+
+	marks := make(map[uint32]struct{})
+	total := 0
+	marked := 0
+	for _, inbound := range document.Inbounds {
+		if _, ok := apiTags[strings.TrimSpace(inbound.Tag)]; ok {
+			continue
+		}
+		total++
+		if inbound.StreamSettings == nil || inbound.StreamSettings.SocketSettings == nil || inbound.StreamSettings.SocketSettings.Mark <= 0 {
+			continue
+		}
+		marked++
+		marks[uint32(inbound.StreamSettings.SocketSettings.Mark)] = struct{}{}
+	}
+	if total == 0 || marked == 0 {
+		state.socketMark = 0
+		state.socketMarkReason = "no client inbound carries streamSettings.sockopt.mark"
+		return
+	}
+	// Usable only when every client inbound carries the very same mark: one
+	// unmarked client inbound would let its traffic escape the filter, and
+	// two different marks cannot be matched by a single rule.
+	if len(marks) != 1 || marked != total {
+		state.socketMark = 0
+		state.socketMarkMixed = true
+		state.socketMarkReason = "client inbounds do not share one streamSettings.sockopt.mark"
+		return
+	}
+	for mark := range marks {
+		state.socketMark = mark
+		state.socketMarkSeen = true
+		state.socketMarkReason = "all inbounds share one streamSettings.sockopt.mark"
+	}
 }
 
 func (d APICapabilityDetector) withDefaults() APICapabilityDetector {

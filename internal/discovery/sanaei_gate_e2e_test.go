@@ -28,10 +28,11 @@ func sanaeiGateHasIssueCode(issues []SessionEvidenceIssue, code SessionEvidenceI
 	return false
 }
 
-// emptyOnlineUsersProvider builds an in-process evidence provider whose API
-// runner returns an empty online-users result, so the StatsUserOnline gate is
-// the only thing that decides between a typed not-enabled error and a genuine
-// no-sessions outcome.
+// emptyOnlineUsersProvider builds an in-process evidence provider for the
+// Sanaei fork whose API reports no online users. The fork has no
+// `statsonlineiplist -all`, so the per-user path runs and the StatsUserOnline
+// gate is the only thing that decides between a typed not-enabled error and a
+// genuine no-sessions outcome.
 func emptyOnlineUsersProvider(t *testing.T, target RuntimeTarget) XraySessionEvidenceProvider {
 	t.Helper()
 
@@ -39,11 +40,20 @@ func emptyOnlineUsersProvider(t *testing.T, target RuntimeTarget) XraySessionEvi
 		result: Result{Targets: []RuntimeTarget{target}},
 	})
 	provider.ProbeEndpoint = func(context.Context, APIEndpoint) error { return nil }
-	provider.RunAPICommand = func(_ context.Context, _ string, _ string, _ time.Duration, command string, _ ...string) ([]byte, error) {
-		if command != "statsgetallonlineusers" {
+	provider.RunAPICommand = func(_ context.Context, _ string, _ string, _ time.Duration, command string, args ...string) ([]byte, error) {
+		switch command {
+		case "statsonlineiplist":
+			if len(args) == 1 && args[0] == "-all" {
+				return nil, errNoAllFlag()
+			}
+			t.Fatalf("unexpected per-user call %q %v", command, args)
+			return nil, nil
+		case "statsgetallonlineusers":
+			return []byte(`{"users":[]}`), nil
+		default:
 			t.Fatalf("unexpected command %q", command)
+			return nil, nil
 		}
-		return []byte(`{"users":[]}`), nil
 	}
 
 	return provider

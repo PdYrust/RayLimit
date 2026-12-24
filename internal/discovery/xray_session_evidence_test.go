@@ -210,6 +210,11 @@ func TestXraySessionEvidenceProviderReportsInsufficientWhenContainerizedHostProc
 			Targets: []RuntimeTarget{target},
 		},
 	})
+	// No container runtime on the test host: the inspect is stubbed to say
+	// the container publishes no ports, which is the case under test.
+	provider.APIDetector.inspectDocker = func(context.Context, []string) (map[string]dockerContainerInspect, error) {
+		return map[string]dockerContainerInspect{"container-1": {}}, nil
+	}
 
 	result, err := provider.ObserveSessions(context.Background(), testXrayEvidenceRuntime())
 	if err != nil {
@@ -276,6 +281,13 @@ func TestXraySessionEvidenceProviderReturnsNoSessionsWhenQueryFindsNone(t *testi
 	provider.ProbeEndpoint = func(context.Context, APIEndpoint) error { return nil }
 	provider.RunAPICommand = func(_ context.Context, _ string, _ string, _ time.Duration, command string, args ...string) ([]byte, error) {
 		switch command {
+		case "statsonlineiplist":
+			// Older build or fork: no -all, so the per-user path is what runs.
+			if out, probe := rejectsAllFlag(command, args); probe {
+				return out, errNoAllFlag()
+			}
+			t.Fatalf("unexpected per-user call %q %v", command, args)
+			return nil, nil
 		case "statsgetallonlineusers":
 			return []byte(`{"users":[]}`), nil
 		default:
@@ -349,6 +361,10 @@ func TestXraySessionEvidenceProviderQueriesContainerizedHostProcessViaContainerA
 		case "statsgetallonlineusers":
 			return []byte(`{"users":["user-a"]}`), nil
 		case "statsonlineiplist":
+			// Older build or fork: no -all, so the per-user path is what runs.
+			if out, probe := rejectsAllFlag(command, args); probe {
+				return out, errNoAllFlag()
+			}
 			if len(args) != 2 || args[0] != "-email" || args[1] != "user-a" {
 				t.Fatalf("unexpected statsonlineiplist args %#v", args)
 			}
@@ -446,6 +462,10 @@ func TestXraySessionEvidenceProviderReturnsObservedSessionsFromOnlineIPEvidence(
 		case "statsgetallonlineusers":
 			return []byte(`{"users":["user-a"]}`), nil
 		case "statsonlineiplist":
+			// Older build or fork: no -all, so the per-user path is what runs.
+			if out, probe := rejectsAllFlag(command, args); probe {
+				return out, errNoAllFlag()
+			}
 			if len(args) != 2 || args[0] != "-email" || args[1] != "user-a" {
 				t.Fatalf("unexpected statsonlineiplist args %#v", args)
 			}
@@ -495,6 +515,10 @@ func TestXraySessionEvidenceProviderFlagsInvalidQueryEvidence(t *testing.T) {
 		case "statsgetallonlineusers":
 			return []byte(`{"users":["user-a"]}`), nil
 		case "statsonlineiplist":
+			// Older build: no -all, so the per-user path is what runs.
+			if out, probe := rejectsAllFlag(command, args); probe {
+				return out, errNoAllFlag()
+			}
 			return []byte(`{"name":"user>>>user-a>>>online","ips":{"203.0.113.10":1710000000,"not-an-ip":1710000001}}`), nil
 		default:
 			t.Fatalf("unexpected xray api command %q with args %#v", command, args)
@@ -535,6 +559,10 @@ func TestXraySessionEvidenceProviderReturnsMultipleObservedSessionsFromOnlineIPs
 		case "statsgetallonlineusers":
 			return []byte(`{"users":["user-b","user-a"]}`), nil
 		case "statsonlineiplist":
+			// Older build: no -all, so the per-user path is what runs.
+			if out, probe := rejectsAllFlag(command, args); probe {
+				return out, errNoAllFlag()
+			}
 			if len(args) != 2 || args[0] != "-email" {
 				t.Fatalf("unexpected statsonlineiplist args %#v", args)
 			}
@@ -571,7 +599,11 @@ func TestXraySessionEvidenceProviderReturnsMultipleObservedSessionsFromOnlineIPs
 	}
 }
 
-func TestXraySessionEvidenceProviderReportsInsufficientWhenOnlineUserHasNoIPEntries(t *testing.T) {
+// A user Xray still lists but that has no IPs any more has just
+// disconnected. It is not evidence of anything, and it must not be reported
+// as insufficient: that would make limit --execute fail at random whenever a
+// user hangs up during a query. The run is a plain no-sessions observation.
+func TestXraySessionEvidenceProviderReportsNoSessionsWhenOnlineUserHasNoIPEntries(t *testing.T) {
 	configPath := writeXrayAPIConfig(t, `{
   "api": {"tag":"api","services":["StatsService"]},
   "inbounds": [{"tag":"api","listen":"127.0.0.1","port":10085}]
@@ -600,14 +632,11 @@ func TestXraySessionEvidenceProviderReportsInsufficientWhenOnlineUserHasNoIPEntr
 		t.Fatalf("expected observation to succeed, got %v", err)
 	}
 
-	if result.State() != SessionEvidenceStateInsufficient {
-		t.Fatalf("expected insufficient state, got %#v", result)
+	if result.State() != SessionEvidenceStateNoSessions {
+		t.Fatalf("expected no_sessions state, got %#v", result)
 	}
-	if len(result.Issues) != 1 || result.Issues[0].Code != SessionEvidenceIssueInsufficient {
-		t.Fatalf("expected insufficient issue, got %#v", result.Issues)
-	}
-	if !strings.Contains(result.Issues[0].Message, "no live client IP evidence") {
-		t.Fatalf("expected issue to mention missing online ip evidence, got %#v", result.Issues)
+	if len(result.Issues) != 0 {
+		t.Fatalf("expected no issues for a user that simply went offline, got %#v", result.Issues)
 	}
 }
 

@@ -204,3 +204,40 @@ func sameEvidenceRuntime(left SessionRuntime, right SessionRuntime) bool {
 		left.HostPID == right.HostPID &&
 		strings.TrimSpace(left.ContainerID) == strings.TrimSpace(right.ContainerID)
 }
+
+// RestrictToUsers narrows a session evidence result to the sessions whose
+// user is in users. It is how "every user of inbound X" becomes a concrete
+// set of client IPs: Xray reports online IPs per user and the inbound's user
+// list separately, so the intersection is the inbound's current clients.
+// Sessions that do not carry a user identity are dropped, because there is no
+// way to tell which inbound they came in through.
+func (r SessionEvidenceResult) RestrictToUsers(users []string) SessionEvidenceResult {
+	if len(users) == 0 || len(r.Evidence) == 0 {
+		return SessionEvidenceResult{Provider: r.Provider, Runtime: r.Runtime}
+	}
+	allowed := make(map[string]struct{}, len(users))
+	for _, user := range users {
+		allowed[strings.ToLower(strings.TrimSpace(user))] = struct{}{}
+	}
+
+	kept := make([]SessionEvidence, 0, len(r.Evidence))
+	for _, evidence := range r.Evidence {
+		user := strings.ToLower(strings.TrimSpace(xrayOnlineIPSessionUser(evidence.Session.ID)))
+		if _, ok := allowed[user]; !ok {
+			continue
+		}
+		kept = append(kept, evidence)
+	}
+	return SessionEvidenceResult{Provider: r.Provider, Runtime: r.Runtime, Evidence: kept}
+}
+
+// xrayOnlineIPSessionUser returns the user encoded in an online-IP session id
+// ("xray-online-ip:<user>|<ip>"), or "" for any other id.
+func xrayOnlineIPSessionUser(sessionID string) string {
+	if !IsXrayOnlineIPSessionID(sessionID) {
+		return ""
+	}
+	rest := strings.TrimPrefix(strings.TrimSpace(sessionID), xrayOnlineIPSessionIDPrefix)
+	user, _, _ := strings.Cut(rest, xrayOnlineIPSessionIDSeparator)
+	return user
+}
