@@ -40,10 +40,11 @@ func TestTwoInboundsGetIndependentTCPSendBuffers(t *testing.T) {
 	// nothing, so whatever Xray pulled for it stays queued.
 	stallOnDownload(runtime, t, Account{User: "bob", Pass: "pw-b"}, "127.0.0.3", runtime.SocksAddrB)
 	stallOnDownload(runtime, t, Account{User: "alice", Pass: "pw-a"}, "127.0.0.2", runtime.SocksAddr)
-	time.Sleep(1500 * time.Millisecond)
 
-	queuedCapped := queuedToward(t, "127.0.0.2")
-	queuedLarge := queuedToward(t, "127.0.0.3")
+	// Each queue is read once it has stopped growing, not after a fixed
+	// sleep, so a slow start under a full test run is not misread as a cap.
+	queuedCapped := settleQueued(t, "127.0.0.2")
+	queuedLarge := settleQueued(t, "127.0.0.3")
 	t.Logf("data held for a client reading nothing: capped inbound=%d bytes, uncapped inbound=%d bytes", queuedCapped, queuedLarge)
 
 	// The cap binds: far less is pulled ahead of the capped client.
