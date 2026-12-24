@@ -94,8 +94,11 @@ type limitOptions struct {
 	unlimited           bool
 	execute             bool
 	allowMissingTCState bool
-	skipPrivilegeCheck  bool
-	privilegeProbe      func(ctx context.Context) error
+	// once executes without storing the rule: a limit that is meant to be
+	// temporary and must not be re-applied by the daemon.
+	once               bool
+	skipPrivilegeCheck bool
+	privilegeProbe     func(ctx context.Context) error
 }
 
 func (o limitOptions) Validate() error {
@@ -478,27 +481,45 @@ func (a App) newLimitCommand() command {
 	return cmd
 }
 
-func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd command) int {
-	flags := flag.NewFlagSet(cmd.name, flag.ContinueOnError)
+// parseLimitArgs parses the arguments of one `raylimit limit` invocation,
+// without the leading "limit", with the very flag set the command uses. It is
+// the single place that decides what a valid limit looks like, so the command
+// and the rule store cannot disagree about it.
+//
+// It returns the options filled in except for the privilege probe, which needs
+// the app, and the flag set, so callers can see which flags were given.
+func parseLimitArgs(args []string, commandName string) (limitOptions, *flag.FlagSet, error) {
+	return parseLimitArgsWith(args, commandName, false)
+}
+
+// parseLimitArgsWith is parseLimitArgs with control over the runtime
+// selector. The `limit` command requires one: a person should say which
+// runtime they mean. A stored rule may omit it, because the daemon finds the
+// runtime afresh on every pass and most servers have exactly one Xray.
+func parseLimitArgsWith(args []string, commandName string, requireRuntime bool) (limitOptions, *flag.FlagSet, error) {
+	flags := flag.NewFlagSet(commandName, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 
-	outputFormat := string(discovery.OutputFormatText)
-	source := ""
-	name := ""
-	container := ""
-	pid := 0
-	device := ""
-	direction := ""
-	rate := int64(0)
-	ip := ""
-	inbound := ""
-	outbound := ""
-	ipAggregation := ""
-	unlimited := false
-	execute := false
-	remove := false
-	allowMissingTCState := false
-	skipPrivilegeCheck := false
+	var (
+		outputFormat        string
+		source              string
+		name                string
+		container           string
+		pid                 int
+		device              string
+		direction           string
+		rate                int64
+		ip                  string
+		inbound             string
+		outbound            string
+		ipAggregation       string
+		unlimited           bool
+		execute             bool
+		remove              bool
+		allowMissingTCState bool
+		skipPrivilegeCheck  bool
+	)
+	outputFormat = string(discovery.OutputFormatText)
 
 	flags.StringVar(&outputFormat, "format", outputFormat, "output format")
 	flags.StringVar(&source, "source", source, "discovery source")
@@ -517,19 +538,14 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 	flags.BoolVar(&execute, "execute", execute, "perform real local tc execution")
 	flags.BoolVar(&remove, "remove", remove, "remove the selected target rule set instead of planning a new one")
 	flags.BoolVar(&allowMissingTCState, "allow-missing-tc-state", allowMissingTCState, "allow real execution when tc state cannot be observed first")
+	once := flags.Bool("once", false, "execute without keeping the rule, so the daemon does not re-apply this limit")
 	flags.BoolVar(&skipPrivilegeCheck, "skip-privilege-check", skipPrivilegeCheck, "skip the up-front privilege check (trust CAP_NET_ADMIN); real tc commands still enforce EPERM")
 
 	if err := flags.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			writeCommandHelp(streams.stdout, cmd)
-			return exitCodeSuccess
-		}
-
-		return writeCommandUsageError(streams.stderr, cmd, err.Error())
+		return limitOptions{}, nil, err
 	}
-
 	if flags.NArg() != 0 {
-		return writeCommandUsageError(streams.stderr, cmd, "unexpected arguments: %v", flags.Args())
+		return limitOptions{}, nil, fmt.Errorf("unexpected arguments: %v", flags.Args())
 	}
 
 	options := limitOptions{
@@ -555,16 +571,40 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 		unlimited:           unlimited,
 		execute:             execute,
 		allowMissingTCState: allowMissingTCState,
+		once:                *once,
 		skipPrivilegeCheck:  skipPrivilegeCheck || envFlagEnabled("RAYLIMIT_SKIP_PRIVILEGE_CHECK"),
-		privilegeProbe:      newCachedTCPrivilegeProbe(a.tcRunner, a.overrides.tcBinary),
 	}
 	if remove {
 		options.operation = limitOperationRemove
 	}
-
 	if err := options.Validate(); err != nil {
+		if requireRuntime || !isMissingRuntimeSelector(err) {
+			return limitOptions{}, nil, err
+		}
+		// Only the selector was missing. Everything else validated, and the
+		// rule is allowed to run against whatever the daemon finds.
+		options.runtime = limitRuntimeSelection{}
+	}
+	return options, flags, nil
+}
+
+// isMissingRuntimeSelector reports whether the error is only that no runtime
+// was selected.
+func isMissingRuntimeSelector(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "select one runtime with")
+}
+
+func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd command) int {
+	options, _, err := parseLimitArgsWith(args, cmd.name, true)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeCommandHelp(streams.stdout, cmd)
+			return exitCodeSuccess
+		}
+
 		return writeCommandUsageError(streams.stderr, cmd, err.Error())
 	}
+	options.privilegeProbe = newCachedTCPrivilegeProbe(a.tcRunner, a.overrides.tcBinary)
 	result, err := a.discovery.Discover(ctx, discovery.Request{})
 	if err != nil {
 		streams.diag.Errorf(logPhaseDiscovery, "limit planning failed during discovery: %s", err)
@@ -607,7 +647,73 @@ func (a App) runLimit(ctx context.Context, args []string, streams commandIO, cmd
 		return exitCodeFailure
 	}
 
+	// The limit is on the system. From here on it is also a rule, so the
+	// daemon keeps it there: re-applies it after a client reconnects or the
+	// server reboots, and stops once the rule is removed. Only a real run
+	// makes a rule; a dry run says nothing about what should be.
+	if err := a.rememberRule(options, streams); err != nil {
+		streams.diag.Errorw(logPhaseExecution, "the limit was applied but its rule could not be stored; the daemon will not keep it", errorLogField(err))
+		return exitCodeFailure
+	}
+
 	return exitCodeSuccess
+}
+
+// rememberRule stores the rule of an executed limit, and takes it away for
+// an executed --remove. A dry run changes nothing here, and --once executes
+// without leaving a rule behind.
+func (a App) rememberRule(options limitOptions, streams commandIO) error {
+	if !options.execute || options.once || a.rulesPath == "" {
+		return nil
+	}
+	store, err := OpenRuleStore(a.rulesPath)
+	if err != nil {
+		return err
+	}
+	if options.operation == limitOperationRemove {
+		return a.forgetRules(store, options)
+	}
+	return store.Add(RuleFromOptions(options))
+}
+
+// forgetRules takes away every stored rule about the same subject as a
+// --remove command: the same target, device and direction. It matches on
+// those and not on the whole command line, because a rule carries the rate
+// and a remove command does not, and because a rule was stored without a
+// runtime selector while a remove command needs one. Removing a subject
+// with no rule is not an error: the goal is that it is gone.
+func (a App) forgetRules(store *RuleStore, options limitOptions) error {
+	rules, err := store.List()
+	if err != nil {
+		return err
+	}
+	subject := ruleSubject{
+		target:    options.target,
+		device:    options.device,
+		direction: options.direction,
+	}
+	for _, rule := range rules {
+		parsed, _, err := parseLimitArgsWith(rule.Args, "rule", false)
+		if err != nil {
+			// The store validates on read, so this cannot happen; if it
+			// does, leave the rule alone rather than drop something unknown.
+			continue
+		}
+		if (ruleSubject{target: parsed.target, device: parsed.device, direction: parsed.direction}) == subject {
+			if err := store.Remove(rule); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ruleSubject is what a limit is about, independent of its rate and of how
+// the runtime was selected.
+type ruleSubject struct {
+	target    limitTargetSelection
+	device    string
+	direction tc.Direction
 }
 
 func (a App) limitReport(ctx context.Context, target discovery.RuntimeTarget, options limitOptions, providerErrors []discovery.ProviderError) (limitReport, error) {

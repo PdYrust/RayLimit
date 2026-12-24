@@ -75,7 +75,11 @@ type sessionEvidenceProvider interface {
 }
 
 type App struct {
-	discovery        discoveryService
+	discovery discoveryService
+	// rulesPath is where executed limits are kept as rules for the daemon.
+	// Empty means rules are not kept: tests that build an App directly never
+	// touch a real state directory unless they choose a path.
+	rulesPath        string
 	limiterPlanner   tcPlanner
 	tcInspector      tcStateInspector
 	nftInspector     nftablesStateInspector
@@ -127,7 +131,13 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return writeRootUsageError(stderr, "%s", err.Error())
 	}
 
-	return newAppWithOverrides(resolveOverrides(flagOverrides)).Run(remaining, stdout, stderr)
+	return newAppWithOverrides(resolveOverrides(flagOverrides)).withRuleStore(DefaultRuleStorePath()).Run(remaining, stdout, stderr)
+}
+
+// withRuleStore makes executed limits into kept rules at path.
+func (a App) withRuleStore(path string) App {
+	a.rulesPath = path
+	return a
 }
 
 func NewApp(discoverySvc discoveryService) App {
