@@ -47,6 +47,13 @@ SystemCallErrorNumber=EPERM
 # /home. Hiding those directories leaves the symlink dangling, and the
 # daemon then cannot see the runtime at all. The system stays read-only
 # everywhere except the state directory, which is what ProtectSystem gives.
+# It is a daemon: bring it back if it dies, and do not count a clean stop
+# as a failure.
+Restart=on-failure
+RestartSec=5s
+# Stop cleanly: SIGTERM ends the loop after the pass that is running.
+KillSignal=SIGTERM
+TimeoutStopSec=30s
 
 [Install]
 WantedBy=multi-user.target
