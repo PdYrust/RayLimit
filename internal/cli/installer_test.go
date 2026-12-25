@@ -298,3 +298,46 @@ func TestInstallerPathsAreLogicalNotStaged(t *testing.T) {
 		t.Fatalf("DESTDIR was applied twice: %s exists. Pass logical paths, the scripts stage them.", doubled)
 	}
 }
+
+// A path with a space in it is where an unquoted substitution breaks. The
+// staging root is given a space on purpose, and update.sh, which substitutes
+// the staged state directory, must still create it in the right place.
+//
+// The broken form does not fail loudly: the unquoted path splits at the
+// first space, so the state directory is created at a prefix of the path,
+// outside the staging root, and the script reports success. The test
+// therefore checks where the directory ended up.
+func TestInstallerSurvivesAPathWithASpace(t *testing.T) {
+	env := newInstallerEnv(t)
+	// t.TempDir() has no space; move the root to one that has, under a
+	// parent the test owns so a stray directory is caught, not leaked.
+	parent := t.TempDir()
+	env.root = filepath.Join(parent, "release staging root")
+	if err := os.MkdirAll(env.root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env.run(t, "install.sh", releaseDir(t, "9.9.8-test"))
+
+	if out, err := env.runInstalled(t, "update.sh", "--package-dir", releaseDir(t, "9.9.9-test")); err != nil {
+		t.Fatalf("update.sh with a space in the staging root: %v\n%s", err, out)
+	}
+	if !env.has("/etc/systemd/system/raylimit.service") {
+		t.Error("update did not install the unit when the root has a space")
+	}
+	if !strings.Contains(env.read(t, "/usr/local/share/raylimit/install.env"), "RAYLIMIT_VERSION=9.9.9-test") {
+		t.Error("update did not record the new version when the root has a space")
+	}
+	// The state directory the update creates must be the staged one.
+	stagedState := filepath.Join(env.root, "var", "lib", "raylimit")
+	if info, err := os.Stat(stagedState); err != nil || !info.IsDir() {
+		t.Errorf("update did not create the state directory at %s", stagedState)
+	}
+	// A split path stops at the first space, so it creates a directory at
+	// the prefix of the root's name, next to the root. That one place is
+	// checked, and only it: watching all of /tmp would also catch whatever
+	// the other test packages put there while this runs.
+	splitPrefix := filepath.Join(parent, "release")
+	if info, err := os.Stat(splitPrefix); err == nil && info.IsDir() {
+		t.Errorf("a path with a space was split: update created %s", splitPrefix)
+	}
+}

@@ -385,9 +385,11 @@ raylimit_load_manifest() {
                 RAYLIMIT_MANIFEST_ETC_DIR=$value
                 ;;
             RAYLIMIT_STATE_DIR)
+                # shellcheck disable=SC2034  # read back by update.sh/uninstall.sh after sourcing
                 RAYLIMIT_MANIFEST_STATE_DIR=$value
                 ;;
             RAYLIMIT_UNIT_PATH)
+                # shellcheck disable=SC2034  # read back by update.sh/uninstall.sh after sourcing
                 RAYLIMIT_MANIFEST_UNIT_PATH=$value
                 ;;
         esac

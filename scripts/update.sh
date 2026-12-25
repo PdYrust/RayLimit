@@ -202,7 +202,7 @@ if [ "$RAYLIMIT_INSTALL_SERVICE" = "1" ]; then
     # Install the unit without touching the running one, then act on the
     # decision below: a unit swapped under a running daemon is not picked
     # up until a restart.
-    RAYLIMIT_START_SERVICE=0 raylimit_install_service "$UNIT_TEMPLATE" "$UNIT_DEST" "$BINDIR/$RAYLIMIT_APP_NAME" "$RAYLIMIT_STATE_DIR" $(raylimit_stage_path "$RAYLIMIT_STATE_DIR")
+    RAYLIMIT_START_SERVICE=0 raylimit_install_service "$UNIT_TEMPLATE" "$UNIT_DEST" "$BINDIR/$RAYLIMIT_APP_NAME" "$RAYLIMIT_STATE_DIR" "$(raylimit_stage_path "$RAYLIMIT_STATE_DIR")"
 fi
 raylimit_write_manifest "$MANIFEST_PATH" "$PACKAGE_VERSION"
 if [ "$SERVICE_ACTION" = "start" ]; then
