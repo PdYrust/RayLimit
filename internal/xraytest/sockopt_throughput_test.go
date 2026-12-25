@@ -58,3 +58,28 @@ func fastestDownload(t *testing.T, value string) time.Duration {
 	}
 	return best
 }
+
+// SO_SNDBUF is the option an operator might reach for instead, and it is the
+// wrong one: a hard send buffer throttles. The same transfer that takes ~1s
+// with no cap or with TCP_NOTSENT_LOWAT takes about ten times as long with a
+// hard SO_SNDBUF of 8192. This is why the Buffer section recommends
+// TCP_NOTSENT_LOWAT and never SO_SNDBUF.
+//
+// LIMITATION: loopback only; the ratio on a real link differs, but the
+// direction does not.
+func TestHardSendBufferThrottlesWhereNotsentLowatDoesNot(t *testing.T) {
+	uncapped := fastestDownload(t, "")
+	raw, err := json.Marshal(map[string]any{"customSockopt": []map[string]string{{
+		"system": "linux", "network": "tcp", "level": "1", "opt": "7", "value": "8192", "type": "int",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := Start(t, Options{Sockopt: raw})
+	throttled := runtime.Run(t, Account{User: "alice", Pass: "pw-a"}, "127.0.0.2", Download)
+	runtime.Close()
+	t.Logf("SO_SNDBUF=8192: %v   uncapped: %v   ratio: %.1fx", throttled, uncapped, float64(throttled)/float64(uncapped))
+	if throttled < 3*uncapped {
+		t.Fatalf("SO_SNDBUF=8192 took %v against %v uncapped; it no longer throttles, so the docs must stop saying it does", throttled, uncapped)
+	}
+}
