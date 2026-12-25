@@ -281,8 +281,24 @@ func TestRunHelpForLimitCommand(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Current execution paths:") {
 		t.Fatalf("expected limiter-status guidance, got %q", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "--ip all currently installs a runtime-local shared baseline through a direct matchall attachment") {
-		t.Fatalf("expected executable-workflow guidance, got %q", stdout.String())
+	// The help must not promise a matchall baseline: that is the filter which
+	// shaped the whole device, and --execute is refused without a mark now.
+	if strings.Contains(stdout.String(), "matchall attachment") {
+		t.Fatalf("the help still describes a matchall baseline, which --ip all no longer installs: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "--ip all installs a runtime-local shared baseline keyed on the runtime's socket mark") {
+		t.Fatalf("expected the help to say the shared baseline is keyed on the socket mark, got %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Without a usable mark --execute is refused") {
+		t.Fatalf("expected the help to say what happens without a mark, got %q", stdout.String())
+	}
+	// The per-inbound per-user form and the daemon's rule storage are public
+	// behaviour and belong in the help.
+	if !strings.Contains(stdout.String(), "With --per-ip, every user of that inbound gets a separate limit") {
+		t.Fatalf("expected --per-ip guidance in help text, got %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "Keeping a limit in place:") || !strings.Contains(stdout.String(), "--once --execute runs it one time without storing a rule") {
+		t.Fatalf("expected the help to explain that --execute stores a rule and --once does not, got %q", stdout.String())
 	}
 	if !strings.Contains(stdout.String(), "--ip all --ip-aggregation per_ip expands the current live client IP set through Xray-backed session evidence and reuses the specific IP direct attachment path for apply and remove. Shared root-qdisc cleanup stays conservative and only runs when the current visible client IP set proves that cleanup is safe. When live evidence is unavailable or insufficient, planning is blocked and execution is refused.") {
 		t.Fatalf("expected per_ip workflow guidance in help text, got %q", stdout.String())
@@ -290,6 +306,7 @@ func TestRunHelpForLimitCommand(t *testing.T) {
 	if !strings.Contains(stdout.String(), "--inbound adds concrete nftables mark plus tc fw attachment when readable Xray config proves one concrete TCP listener for the selected inbound tag.") {
 		t.Fatalf("expected inbound workflow boundary guidance in help text, got %q", stdout.String())
 	}
+
 	if !strings.Contains(stdout.String(), "--outbound adds concrete nftables output matching plus tc fw attachment when readable Xray config proves one unique non-zero outbound socket mark without proxy or dialer-proxy indirection.") {
 		t.Fatalf("expected outbound workflow boundary guidance in help text, got %q", stdout.String())
 	}
