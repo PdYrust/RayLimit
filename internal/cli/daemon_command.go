@@ -79,6 +79,23 @@ func (a App) runDaemon(ctx context.Context, args []string, streams commandIO, cm
 	}
 
 	d := newDaemon(a, intervalValue)
+	// A failed or skipped rule is an error the operator needs in the journal;
+	// a quiet pass is not logged at all.
+	d.onReport = func(report daemonPassReport) {
+		if report.hasTrouble() {
+			streams.diag.Errorw(logPhaseExecution, "daemon pass could not keep every rule",
+				intLogField("applied", report.Applied), intLogField("already_in_place", report.Kept), intLogField("released", report.Released),
+				intLogField("skipped", report.Skipped), intLogField("failed", report.Failed))
+			for _, entry := range report.Rules {
+				if entry.Outcome == "failed" || entry.Outcome == "skipped" {
+					streams.diag.Errorf(logPhaseExecution, "daemon %s: %s: %s", entry.Outcome, entry.Rule, entry.Detail)
+				}
+			}
+			return
+		}
+		streams.diag.Infow(logPhaseExecution, "daemon pass",
+			intLogField("applied", report.Applied), intLogField("already_in_place", report.Kept), intLogField("released", report.Released))
+	}
 	if *once {
 		d.pass()
 		_, _ = io.WriteString(streams.stdout, d.lastPass.String())

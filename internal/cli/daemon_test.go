@@ -5,6 +5,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,14 +81,24 @@ func TestDaemonWithoutAPassTheLateClientIsNotLimited(t *testing.T) {
 func TestDaemonSkipsARuleWhenTheRuntimeIsAmbiguous(t *testing.T) {
 	rulesPath := filepath.Join(t.TempDir(), "rules.json")
 	store, _ := OpenRuleStore(rulesPath)
-	_ = store.Add(Rule{Args: []string{"--inbound", "a", "--per-ip", "--device", "lo", "--direction", "download", "--rate", "1024"}})
+	_ = store.Add(perIPInboundRule("A"))
 
-	daemon := newTestDaemonWithTargets(t, rulesPath, []discovery.RuntimeTarget{testLimitRuntimeTarget(), testLimitRuntimeTarget()})
+	two := []discovery.RuntimeTarget{
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 1, ExecutablePath: "/usr/local/bin/xray", ResolvedConfigPaths: []string{"/etc/xray/config.json"}}},
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 2, ExecutablePath: "/usr/local/bin/xray", ResolvedConfigPaths: []string{"/var/lib/marzban/config.json"}}},
+	}
+	daemon := newTestDaemonWithTargets(t, rulesPath, two)
 	if applied := daemon.pass(); applied != 0 {
 		t.Fatalf("an ambiguous runtime must skip the rule, applied %d", applied)
 	}
-	if !strings.Contains(daemon.lastReport(), "ambiguous") {
-		t.Fatalf("the skip must be reported as ambiguity:\n%s", daemon.lastReport())
+	// The report must tell the operator exactly what to write, and that must
+	// be something --name really selects with.
+	for _, want := range []string{"ambiguous", "--name", "/etc/xray/config.json", "/var/lib/marzban/config.json"} {
+		if !strings.Contains(daemon.lastReport(), want) {
+			t.Fatalf("the ambiguity report must contain %q so the operator knows what to write:\n%s", want, daemon.lastReport())
+		}
 	}
 
 	daemon = newTestDaemonWithTargets(t, rulesPath, nil)
@@ -96,6 +107,49 @@ func TestDaemonSkipsARuleWhenTheRuntimeIsAmbiguous(t *testing.T) {
 	}
 	if !strings.Contains(daemon.lastReport(), "no runtime") {
 		t.Fatalf("the skip must be reported as no runtime found:\n%s", daemon.lastReport())
+	}
+}
+
+// Two Xrays on one server, both named "xray". A rule that names its runtime
+// by the config that Xray runs is applied to that one and not to the other.
+// This is the position a real server with a second Xray is in, and before
+// --name matched config paths every rule was simply skipped.
+func TestDaemonAppliesANamedRuleToTheRightOneOfTwoRuntimes(t *testing.T) {
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	store, _ := OpenRuleStore(rulesPath)
+	rule := Rule{Args: append([]string{"--name", "/var/lib/marzban/config.json"}, perIPInboundRule("A").Args...)}
+	if err := store.Add(rule); err != nil {
+		t.Fatal(err)
+	}
+
+	mine := discovery.RuntimeTarget{
+		Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+		HostProcess: &discovery.HostProcessCandidate{PID: 2, ExecutablePath: "/usr/local/bin/xray", ResolvedConfigPaths: []string{"/var/lib/marzban/config.json"}},
+	}
+	other := discovery.RuntimeTarget{
+		Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+		HostProcess: &discovery.HostProcessCandidate{PID: 1, ExecutablePath: "/usr/local/bin/xray", ResolvedConfigPaths: []string{"/etc/xray/config.json"}},
+	}
+	daemon := newTestDaemonWithTargets(t, rulesPath, []discovery.RuntimeTarget{other, mine})
+	daemon.daemon.app.sessionEvidence = &stubSessionEvidenceProvider{
+		inbounds: map[string][]string{"A": {"alice"}},
+		result: discovery.SessionEvidenceResult{Provider: "xray_api", Runtime: discovery.SessionRuntime{Source: discovery.DiscoverySourceHostProcess, Name: "edge-a", HostPID: 2}, Evidence: []discovery.SessionEvidence{
+			{Session: discovery.Session{ID: "xray-online-ip:alice|203.0.113.10", Runtime: discovery.SessionRuntime{Source: discovery.DiscoverySourceHostProcess, Name: "edge-a", HostPID: 2}, Client: discovery.SessionClient{IP: "203.0.113.10"}}},
+		}},
+	}
+	if applied := daemon.pass(); applied != 1 {
+		t.Fatalf("the named rule must be applied to the one runtime it names, applied %d\n%s", applied, daemon.lastReport())
+	}
+	if !daemon.limitedIP("203.0.113.10") {
+		t.Fatalf("the client was not limited on the named runtime:\n%s", daemon.lastReport())
+	}
+	// A name no runtime has is a skip with a reason, not a silent no-op.
+	store, _ = OpenRuleStore(rulesPath)
+	_ = store.Remove(rule)
+	_ = store.Add(Rule{Args: append([]string{"--name", "/nowhere/config.json"}, perIPInboundRule("A").Args...)})
+	daemon.pass()
+	if !strings.Contains(daemon.lastReport(), `no runtime matches --name "/nowhere/config.json"`) {
+		t.Fatalf("a rule naming a runtime that is not there must say so:\n%s", daemon.lastReport())
 	}
 }
 
@@ -307,4 +361,39 @@ func commandsString(commands []tc.Command) string {
 		b.WriteString(strings.Join(c.Args, " ") + "\n")
 	}
 	return b.String()
+}
+
+// The running daemon logs a pass only when its outcome changes. A healthy
+// system is silent, so the line that matters is not buried under one every
+// five seconds, and a rule that starts failing is reported the moment it does.
+func TestDaemonLoopReportsOnlyWhenTheOutcomeChanges(t *testing.T) {
+	rulesPath := filepath.Join(t.TempDir(), "rules.json")
+	store, _ := OpenRuleStore(rulesPath)
+	_ = store.Add(perIPInboundRule("A"))
+	// No runtime: every pass skips the rule, identically.
+	daemon := newTestDaemonWithTargets(t, rulesPath, nil)
+	daemon.interval = 15 * time.Millisecond
+
+	var mu sync.Mutex
+	var reports []daemonPassReport
+	daemon.onReport = func(r daemonPassReport) {
+		mu.Lock()
+		reports = append(reports, r)
+		mu.Unlock()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { daemon.Run(ctx); close(stopped) }()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	<-stopped
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 1 {
+		t.Fatalf("an unchanged outcome must be reported once, not on every pass; got %d reports", len(reports))
+	}
+	if !reports[0].hasTrouble() {
+		t.Fatalf("a skipped rule is trouble and must be logged as such: %#v", reports[0])
+	}
 }

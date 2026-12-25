@@ -31,6 +31,10 @@ type daemon struct {
 	// onPass, when set, is called after every pass; tests use it to observe
 	// the loop without sleeping against it.
 	onPass func()
+	// onReport, when set, is called with the report of every pass whose
+	// outcome differs from the previous one. The loop logs through it, so a
+	// healthy system is silent and a change shows up in the journal.
+	onReport func(daemonPassReport)
 
 	lastPass daemonPassReport
 	// limited is, per rule, the set of client IPs the rule has limited. A
@@ -91,7 +95,19 @@ func newDaemon(app App, interval time.Duration) *daemon {
 // that fails is logged and the loop goes on: one bad rule must not stop the
 // others from being kept.
 func (d *daemon) Run(ctx context.Context) {
+	// Report only on change: a daemon that is doing its job has nothing to
+	// say every five seconds, and one that floods the journal hides the line
+	// that matters.
+	var previous daemonOutcome
+	report := func() {
+		current := d.lastPass.outcome()
+		if d.onReport != nil && current != previous {
+			previous = current
+			d.onReport(d.lastPass)
+		}
+	}
 	d.pass()
+	report()
 	ticker := time.NewTicker(d.interval)
 	defer ticker.Stop()
 	for {
@@ -100,8 +116,27 @@ func (d *daemon) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			d.pass()
+			report()
 		}
 	}
+}
+
+// daemonOutcome is what a pass's report boils down to for change detection.
+type daemonOutcome struct {
+	applied, kept, released, skipped, failed int
+	runtime                                  string
+}
+
+func (r daemonPassReport) outcome() daemonOutcome {
+	return daemonOutcome{
+		applied: r.Applied, kept: r.Kept, released: r.Released, skipped: r.Skipped, failed: r.Failed,
+		runtime: r.Runtime,
+	}
+}
+
+// hasTrouble reports whether the pass has something an operator must see.
+func (r daemonPassReport) hasTrouble() bool {
+	return r.Failed != 0 || r.Skipped != 0
 }
 
 // pass brings the system in line with the rules once and returns how many
@@ -129,40 +164,54 @@ func (d *daemon) pass() int {
 		return 0
 	}
 
-	target, reason, ok := d.findRuntime()
+	targets, reason := d.findRuntimes()
 	report.Runtime = reason
 	for _, rule := range rules {
 		entry := daemonRuleLog{Rule: rule.String()}
-		switch {
-		case !ok:
-			// No runtime, or more than one: the rule stays for a pass when
-			// the question has one answer. Shaping a guess could throttle
-			// the wrong Xray.
-			entry.Outcome = "skipped"
-			entry.Detail = reason
+		// A rule runs on every runtime it is about: the one it names, or
+		// the only one there is. With several and no name it is skipped,
+		// because shaping a guess could throttle the wrong Xray.
+		matched, skip := d.ruleTargets(rule, targets)
+		if skip != "" {
+			entry.Outcome, entry.Detail = "skipped", skip
 			report.Skipped++
-		default:
+			report.Rules = append(report.Rules, entry)
+			continue
+		}
+		outcomes := make([]string, 0, len(matched))
+		appliedAny, failedAny := false, false
+		for _, target := range matched {
 			detail, applied, changed, online := d.applyRule(rule, target)
-			entry.Detail = detail
-			if released := d.releaseGone(rule, online); released > 0 {
+			if released := d.releaseGone(rule, online, target); released > 0 {
 				report.Released += released
-				if entry.Detail != "" {
-					entry.Detail += "; "
+				if detail != "" {
+					detail += "; "
 				}
-				entry.Detail += fmt.Sprintf("%d limit(s) released for clients that went offline", released)
+				detail += fmt.Sprintf("%d limit(s) released for clients that went offline", released)
 			}
 			switch {
 			case !applied:
-				entry.Outcome = "failed"
-				report.Failed++
+				failedAny = true
+				outcomes = append(outcomes, "failed: "+detail)
 			case changed:
-				entry.Outcome = "applied"
-				report.Applied++
+				appliedAny = true
+				outcomes = append(outcomes, "applied "+detail)
 			default:
-				// The limit was already in place: the rule is kept, quietly.
-				entry.Outcome = "kept"
-				report.Kept++
+				outcomes = append(outcomes, "already in place")
 			}
+		}
+		entry.Detail = strings.Join(outcomes, "; ")
+		switch {
+		case failedAny:
+			entry.Outcome = "failed"
+			report.Failed++
+		case appliedAny:
+			entry.Outcome = "applied"
+			report.Applied++
+		default:
+			// The limit was already in place: the rule is kept, quietly.
+			entry.Outcome = "kept"
+			report.Kept++
 		}
 		report.Rules = append(report.Rules, entry)
 	}
@@ -170,26 +219,81 @@ func (d *daemon) pass() int {
 	return report.Applied
 }
 
-// findRuntime discovers the Xray runtime once per pass. It reports why it
-// could not pick one: the daemon only acts on a question with one answer.
-func (d *daemon) findRuntime() (discovery.RuntimeTarget, string, bool) {
-	result, err := d.app.discovery.Discover(context.Background(), discovery.Request{})
+// ruleTargets returns the runtimes a rule is about, or a reason to skip it.
+// A rule that names a runtime is about that one only; a rule without a name
+// is about the only runtime there is.
+func (d *daemon) ruleTargets(rule Rule, targets []discovery.RuntimeTarget) ([]discovery.RuntimeTarget, string) {
+	options, _, err := parseLimitArgsWith(rule.Args, "rule", false)
 	if err != nil {
-		return discovery.RuntimeTarget{}, fmt.Sprintf("discovery failed: %v", err), false
+		return nil, err.Error()
 	}
-	targets := result.Targets
 	if len(targets) == 0 {
-		return discovery.RuntimeTarget{}, "no runtime found: no Xray process is running", false
+		return nil, "no runtime found: no Xray process is running"
+	}
+	if name := options.runtime.Name; name != "" {
+		matched := make([]discovery.RuntimeTarget, 0, 1)
+		for _, target := range targets {
+			if runtimeMatchesName(target, name) {
+				matched = append(matched, target)
+			}
+		}
+		if len(matched) == 0 {
+			return nil, fmt.Sprintf("no runtime matches --name %q on this pass", name)
+		}
+		return matched, ""
 	}
 	if len(targets) > 1 {
-		names := make([]string, 0, len(targets))
-		for _, target := range targets {
-			names = append(names, describeLimitRuntime(target))
-		}
-		sort.Strings(names)
-		return discovery.RuntimeTarget{}, fmt.Sprintf("ambiguous: %d runtimes found (%s); select one in the rule with --name", len(targets), strings.Join(names, ", ")), false
+		return nil, "ambiguous"
 	}
-	return targets[0], "", true
+	return targets, ""
+}
+
+// findRuntimes discovers the Xray runtimes once per pass. It reports why
+// nothing can be picked when that is the case: the daemon only acts where
+// the question has an answer.
+func (d *daemon) findRuntimes() ([]discovery.RuntimeTarget, string) {
+	result, err := d.app.discovery.Discover(context.Background(), discovery.Request{})
+	if err != nil {
+		return nil, fmt.Sprintf("discovery failed: %v", err)
+	}
+	targets := result.Targets
+	switch len(targets) {
+	case 0:
+		return nil, "no runtime found: no Xray process is running"
+	case 1:
+		return targets, ""
+	default:
+		hints := make([]string, 0, len(targets))
+		for _, target := range targets {
+			hints = append(hints, runtimeSelectorHint(target))
+		}
+		sort.Strings(hints)
+		return targets, fmt.Sprintf("ambiguous: %d runtimes found; a rule without --name is skipped, name one with --name and one of: %s", len(targets), strings.Join(hints, "  "))
+	}
+}
+
+// runtimeSelectorHint returns a --name value that selects exactly this
+// runtime. It is what the ambiguity report tells the operator to write, so
+// it must be something --name really matches and that stays the same across
+// restarts: the config the runtime runs, else the binary, else its name.
+func runtimeSelectorHint(target discovery.RuntimeTarget) string {
+	if target.HostProcess != nil {
+		for _, path := range target.HostProcess.ResolvedConfigPaths {
+			if path != "" {
+				return path
+			}
+		}
+		if path := strings.TrimSpace(target.HostProcess.ExecutablePath); path != "" {
+			return path
+		}
+	}
+	if target.Identity.Name != "" {
+		return target.Identity.Name
+	}
+	if target.DockerContainer != nil && target.DockerContainer.Name != "" {
+		return target.DockerContainer.Name
+	}
+	return describeLimitRuntime(target)
 }
 
 // applyRule runs one rule against the runtime, the way `limit --execute`
@@ -198,13 +302,6 @@ func (d *daemon) applyRule(rule Rule, target discovery.RuntimeTarget) (string, b
 	options, _, err := parseLimitArgsWith(rule.Args, "rule", false)
 	if err != nil {
 		return err.Error(), false, false, nil
-	}
-	if options.runtime.Name != "" {
-		// A rule may name its runtime; then the found one must be it. This
-		// is the same comparison `limit --name` makes.
-		if target.Identity.Name != options.runtime.Name {
-			return fmt.Sprintf("runtime %q is not the one this pass found", options.runtime.Name), false, false, nil
-		}
 	}
 	options.execute = true
 	// The daemon is the one thing that repeats, so a run may find the limit
@@ -249,7 +346,7 @@ func (d *daemon) onlineNow(report limitReport, options limitOptions) []string {
 // releaseGone takes away the limits a rule gave to clients that are no
 // longer online, and returns how many it released. A client that is still
 // online is remembered; one that was remembered and is gone is released.
-func (d *daemon) releaseGone(rule Rule, online []string) int {
+func (d *daemon) releaseGone(rule Rule, online []string, target discovery.RuntimeTarget) int {
 	d.mu.Lock()
 	if d.limited == nil {
 		d.limited = map[string]map[string]struct{}{}
@@ -288,10 +385,6 @@ func (d *daemon) releaseGone(rule Rule, online []string) int {
 		// Remove the limit the way the command would for that one address.
 		removeOptions := options
 		removeOptions.target = limitTargetSelection{IP: ip}
-		target, _, ok := d.findRuntime()
-		if !ok {
-			return released
-		}
 		report, execErr := d.app.limitReport(context.Background(), target, removeOptions, nil)
 		if execErr != nil || report.ExecutionBlocked {
 			// Leave it remembered: the next pass tries again. Saying it was
