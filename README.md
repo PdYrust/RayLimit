@@ -48,6 +48,7 @@ Highlights since the previous release line. See the [documentation hub](https://
 
 - **Sanaei-fork support.** Discovery recognizes `sanaei*` fork binaries in addition to vanilla `xray`/`xray-core`. When a fork's `StatsUserOnline` service is not enabled, live session queries now report a clear, actionable error instead of a silent "no sessions".
 - **Plain-text `tc`/`nft` fallback.** State parsing works on hosts whose `tc` or `nft` ignore JSON (`-j`) output and on hosts whose `tc` prints malformed JSON (iproute2 5.15, Ubuntu 22.04), falling back to plain text automatically.
+- **A daemon that keeps limits in place.** `limit --execute` stores the limit as a rule, and `raylimit daemon` re-applies the stored rules every few seconds: clients who connect later are limited, limits survive a restart of Xray or the server, and the limit of a client that goes offline is released. The installer enables it as `raylimit.service`.
 - **Idempotent re-apply.** Re-applying a limit against an already-managed device preserves existing sibling classes and filters instead of tearing the tree down, with an execution-time recovery backstop.
 - **Binary-override flags.** `--xray-binary`, `--tc-binary`, `--nft-binary`, and `--container-cli` (each with a `RAYLIMIT_*` env equivalent) let you point RayLimit at non-standard binaries.
 - **Checksum-verified install.** `install.sh` and `update.sh` verify the packaged `SHA256SUMS`.

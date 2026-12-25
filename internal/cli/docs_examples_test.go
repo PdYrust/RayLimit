@@ -33,13 +33,29 @@ func TestDocumentedCommandLinesParse(t *testing.T) {
 			t.Errorf("documented command's global flags do not parse:\n  raylimit %s\n  %v", example, err)
 			continue
 		}
+		// A documented command must at least parse. Commands that run once
+		// are run, which also shows that a command which needs a runtime
+		// fails later with a discovery error (exit 1) rather than a usage
+		// error. A command that runs until stopped is run with --once: the
+		// bare form would never return, and --once proves the command is
+		// registered and its flags parse just the same.
+		runArgs := remaining
+		if len(remaining) > 0 && unboundedCommands[remaining[0]] {
+			runArgs = append(append([]string{}, remaining...), "--once")
+		}
 		app := newParseOnlyApp()
 		app.overrides = resolveOverrides(overrides)
 		var stdout, stderr bytes.Buffer
-		if code := app.Run(remaining, &stdout, &stderr); code == exitCodeUsage {
+		if code := app.Run(runArgs, &stdout, &stderr); code == exitCodeUsage {
 			t.Errorf("documented command is rejected as a usage error:\n  raylimit %s\n  %s", example, firstLine(stderr.String()))
 		}
 	}
+}
+
+// unboundedCommands lists the documented commands that run until stopped.
+// Running one of them from a test would hang the test.
+var unboundedCommands = map[string]bool{
+	"daemon": true,
 }
 
 // Global overrides must come before the subcommand; a documented command that

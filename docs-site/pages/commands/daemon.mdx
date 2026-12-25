@@ -1,0 +1,98 @@
+# daemon
+
+Keep the stored limits in place until stopped.
+
+```bash
+raylimit daemon
+```
+
+## What It Is For
+
+Without the daemon a limit means "this was so once". `limit --execute` shapes whoever is connected at that moment; a client who connects afterwards is not limited, and a restart of Xray or the server takes every limit away with nothing to put it back.
+
+The daemon re-runs every stored rule on an interval, so a rule means "this should be so". Each pass reads the rules, finds the Xray runtime, and runs each rule as if you had typed it again.
+
+## How Rules Are Made
+
+A rule is a `limit` command you ran with `--execute`. The command itself stores it; there is nothing separate to write.
+
+```bash
+sudo raylimit limit --pid 4242 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+- `--execute` stores the rule. A dry run changes nothing, on the system or in the rules.
+- `--remove --execute` takes the rule away, so the daemon stops keeping that limit.
+- `--once --execute` runs a limit one time and stores nothing, for a limit that is meant to be temporary.
+
+The stored rule is the command's own arguments without the runtime selector. A pid changes on every restart, so a rule pinned to one would go stale; the daemon finds the runtime afresh on every pass.
+
+## What A Pass Does
+
+Every five seconds by default:
+
+1. Read the rules from `/var/lib/raylimit/rules.json`.
+2. Find the running Xray runtime.
+3. Apply each rule to the runtime it is about.
+4. Take away the limit of any client that is no longer online, so `tc` does not fill up with classes nobody uses.
+
+A rule whose limit is already in place is left alone. A rule that fails is reported and the pass goes on, so one bad rule cannot stop the others from being kept.
+
+## One Pass By Hand
+
+`--once` runs a single pass, prints what it did, and exits. Use it to see what the daemon would do without starting it.
+
+```bash
+sudo raylimit daemon --once
+```
+
+```text
+daemon pass: 1 applied, 0 already in place, 0 released, 0 skipped, 0 failed
+  applied  raylimit limit --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720
+```
+
+## The Daemon Does Not Guess
+
+A rule without a name is about the only Xray on the server. If there are several, the rule is skipped and the report says why, with the values `--name` accepts:
+
+```text
+daemon pass: 0 applied, 0 already in place, 0 released, 1 skipped, 0 failed
+  runtime: ambiguous: 2 runtimes found; a rule without --name is skipped, name one with --name and one of: /etc/xray/config.json  /var/lib/marzban/config.json
+  skipped  raylimit limit --inbound in-10m ...
+```
+
+Two Xrays on one server are both named `xray`, so the name alone cannot tell them apart. `--name` also accepts the config a runtime runs, or the binary it runs, either of which stays the same across restarts:
+
+```bash
+sudo raylimit limit --name /var/lib/marzban/config.json --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+With no Xray running, every rule is skipped until one is.
+
+## Options
+
+| Flag | Environment variable | Purpose |
+| ---- | -------------------- | ------- |
+| `--interval <duration>` | `RAYLIMIT_DAEMON_INTERVAL` | Time between passes (default `5s`, minimum `500ms`) |
+| `--once` | | Run one pass, print it, and exit |
+| `--rules <file>` | `RAYLIMIT_RULES_FILE`, or `rules.json` under `RAYLIMIT_STATE_DIR` | Where the rules live (default `/var/lib/raylimit/rules.json`) |
+
+## Running As A Service
+
+The installer enables and starts `raylimit.service`, so the daemon comes up at boot and is restarted if it exits. Check it with:
+
+```bash
+systemctl status raylimit.service
+sudo raylimit daemon --once
+```
+
+The service runs the daemon with only `CAP_NET_ADMIN` for shaping plus what it needs to read `/proc` and Xray configs owned by another user, on a read-only system except for the state directory. To install the command without the service, or to install the service without starting it:
+
+```bash
+sudo ./scripts/install.sh --no-service
+sudo ./scripts/install.sh --no-start
+```
+
+## What The Daemon Does Not Do Yet
+
+- **Rules removed by hand.** If the rules file is edited by hand while the daemon is running, a removed rule stops being applied, but a limit it already made stays until its client goes offline. Use `limit --remove --execute`.
+- **Limits made before the daemon started.** A limit that was applied before the daemon ran is released the next time its client is limited and leaves again. It is harmless until then.

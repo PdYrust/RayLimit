@@ -27,7 +27,14 @@ cd raylimit_v0.4.0-beta_linux_amd64
 sudo ./scripts/install.sh
 ```
 
-This installs the binary and the packaged support files to their intended system locations.
+This installs the binary and the packaged support files to their intended system locations, and installs, enables and starts `raylimit.service`. The daemon then keeps every limit you apply with `--execute` in place, including for clients who connect later; see [daemon](../commands/daemon).
+
+To install the command without the service, or to install the service without starting it:
+
+```bash
+sudo ./scripts/install.sh --no-service
+sudo ./scripts/install.sh --no-start
+```
 
 ### Checksum Verification
 
@@ -54,7 +61,16 @@ raylimit --help
 ```bash
 sudo raylimit discover
 sudo raylimit inspect --pid 1234
+systemctl status raylimit.service
 ```
+
+### Uninstall
+
+```bash
+sudo /usr/local/share/raylimit/scripts/uninstall.sh
+```
+
+This stops and disables the daemon and removes the files the installer put in place, including the daemon's rules. Pass `--keep-state` to keep the rules.
 
 ## Local Checkout Path
 

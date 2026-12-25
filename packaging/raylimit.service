@@ -1,0 +1,52 @@
+[Unit]
+Description=RayLimit daemon: keep the stored traffic limits in place
+Documentation=https://github.com/PdYrust/RayLimit
+# The limits live in tc on a network device, and the daemon needs Xray to
+# find the clients. Both are there well before the network is "online", and
+# waiting for it would only delay the first pass.
+After=network.target
+# Xray is usually started by a panel; starting after it lets the first pass
+# find it. If Xray is not up yet the daemon skips that pass and finds it on
+# the next one, so this is an ordering preference, not a requirement.
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=__RAYLIMIT_BINARY__ daemon
+# The daemon shapes traffic with tc, which needs CAP_NET_ADMIN. Nothing else
+# is kept, and no process in the unit may gain more.
+User=root
+Group=root
+# CAP_NET_ADMIN shapes traffic with tc/nft; the three read capabilities are
+# needed to inspect /proc/<pid>/exe (CAP_SYS_PTRACE) and to read Xray configs
+# owned by another user in a 0700 panel directory (CAP_DAC_READ_SEARCH /
+# CAP_DAC_OVERRIDE) when ProtectSystem makes everything else read-only.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+# Read-only everywhere except the state directory, where the rules live.
+ProtectSystem=strict
+StateDirectory=raylimit
+StateDirectoryMode=0755
+PrivateTmp=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Deliberately NOT ProtectHome: RayLimit finds the Xray binary through
+# /proc/<pid>/exe, and a panel or operator may well run Xray from /root or
+# /home. Hiding those directories leaves the symlink dangling, and the
+# daemon then cannot see the runtime at all. The system stays read-only
+# everywhere except the state directory, which is what ProtectSystem gives.
+
+[Install]
+WantedBy=multi-user.target

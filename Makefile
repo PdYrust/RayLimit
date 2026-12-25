@@ -67,6 +67,7 @@ help:
 		'    scripts/update.sh' \
 		'    scripts/uninstall.sh' \
 		'    scripts/installer-common.sh' \
+		'    packaging/raylimit.service' \
 		'  dist/raylimit_v<version>_linux_<arch>.tar.gz' \
 		'  dist/raylimit_v<version>_linux_<arch>.tar.gz.sha256' \
 		'' \
@@ -121,6 +122,7 @@ package-contract-check:
 	@test -f scripts/update.sh || { echo "error: scripts/update.sh is required for release packaging" >&2; exit 1; }
 	@test -f scripts/uninstall.sh || { echo "error: scripts/uninstall.sh is required for release packaging" >&2; exit 1; }
 	@test -f scripts/installer-common.sh || { echo "error: scripts/installer-common.sh is required for release packaging" >&2; exit 1; }
+	@test -f packaging/raylimit.service || { echo "error: packaging/raylimit.service is required for release packaging" >&2; exit 1; }
 
 package-one: validate-version package-contract-check
 	@test -n "$(TARGET_OS)" || { echo "TARGET_OS is required"; exit 1; }
@@ -134,7 +136,7 @@ package-one: validate-version package-contract-check
 	manifest="$$pkg_dir/$(PACKAGE_MANIFEST)"; \
 	echo "Packaging $$pkg_name"; \
 	rm -rf "$$pkg_dir" "$$archive" "$$archive_tmp" "$$checksum" "$$checksum_tmp"; \
-	mkdir -p "$$pkg_dir/scripts"; \
+	mkdir -p "$$pkg_dir/scripts" "$$pkg_dir/packaging"; \
 	CGO_ENABLED=$(CGO_ENABLED) GOOS="$(TARGET_OS)" GOARCH="$(TARGET_ARCH)" \
 		$(GO) build $(GO_BUILD_FLAGS) -ldflags "$(GO_LDFLAGS)" -o "$$pkg_dir/$(APP)" $(CMD); \
 	printf '%s\n' \
@@ -152,6 +154,7 @@ package-one: validate-version package-contract-check
 		"updater=scripts/update.sh" \
 		"uninstaller=scripts/uninstall.sh" \
 		"helper=scripts/installer-common.sh" \
+		"service=packaging/raylimit.service" \
 		"checksums=$(CHECKSUM_MANIFEST)" \
 		> "$$manifest"; \
 	$(INSTALL) -m 0644 README.md "$$pkg_dir/README.md"; \
@@ -161,6 +164,7 @@ package-one: validate-version package-contract-check
 	$(INSTALL) -m 0755 scripts/update.sh "$$pkg_dir/scripts/update.sh"; \
 	$(INSTALL) -m 0755 scripts/uninstall.sh "$$pkg_dir/scripts/uninstall.sh"; \
 	$(INSTALL) -m 0755 scripts/installer-common.sh "$$pkg_dir/scripts/installer-common.sh"; \
+	$(INSTALL) -m 0644 packaging/raylimit.service "$$pkg_dir/packaging/raylimit.service"; \
 	( cd "$$pkg_dir" && find . -type f ! -name '$(CHECKSUM_MANIFEST)' | LC_ALL=C sort | sed 's|^\./||' | xargs $(SHA256SUM) > "$(CHECKSUM_MANIFEST)" ); \
 	chmod 0644 "$$pkg_dir/$(CHECKSUM_MANIFEST)"; \
 	$(TAR) -C "$(DIST_DIR)" -czf "$$archive_tmp" "$$pkg_name"; \
@@ -187,6 +191,7 @@ verify-packages: validate-version
 		test -f "$$pkg_dir/scripts/update.sh" || { echo "error: missing $$pkg_dir/scripts/update.sh" >&2; exit 1; }; \
 		test -f "$$pkg_dir/scripts/uninstall.sh" || { echo "error: missing $$pkg_dir/scripts/uninstall.sh" >&2; exit 1; }; \
 		test -f "$$pkg_dir/scripts/installer-common.sh" || { echo "error: missing $$pkg_dir/scripts/installer-common.sh" >&2; exit 1; }; \
+		test -f "$$pkg_dir/packaging/raylimit.service" || { echo "error: missing $$pkg_dir/packaging/raylimit.service" >&2; exit 1; }; \
 		test -f "$$pkg_dir/$(CHECKSUM_MANIFEST)" || { echo "error: missing $$pkg_dir/$(CHECKSUM_MANIFEST)" >&2; exit 1; }; \
 		( cd "$$pkg_dir" && $(SHA256SUM) -c "$(CHECKSUM_MANIFEST)" >/dev/null ) || { echo "error: $$pkg_dir/$(CHECKSUM_MANIFEST) verification failed" >&2; exit 1; }; \
 		$(TAR) -tzf "$$archive" | grep -Fx "$$pkg_name/$(PACKAGE_MANIFEST)" >/dev/null || { echo "error: $$archive is missing $(PACKAGE_MANIFEST)" >&2; exit 1; }; \
@@ -194,6 +199,7 @@ verify-packages: validate-version
 		$(TAR) -tzf "$$archive" | grep -Fx "$$pkg_name/scripts/update.sh" >/dev/null || { echo "error: $$archive is missing scripts/update.sh" >&2; exit 1; }; \
 		$(TAR) -tzf "$$archive" | grep -Fx "$$pkg_name/scripts/uninstall.sh" >/dev/null || { echo "error: $$archive is missing scripts/uninstall.sh" >&2; exit 1; }; \
 		$(TAR) -tzf "$$archive" | grep -Fx "$$pkg_name/scripts/installer-common.sh" >/dev/null || { echo "error: $$archive is missing scripts/installer-common.sh" >&2; exit 1; }; \
+		$(TAR) -tzf "$$archive" | grep -Fx "$$pkg_name/packaging/raylimit.service" >/dev/null || { echo "error: $$archive is missing packaging/raylimit.service" >&2; exit 1; }; \
 		( cd "$(DIST_DIR)" && $(SHA256SUM) -c "$$(basename "$$checksum")" ); \
 	done
 

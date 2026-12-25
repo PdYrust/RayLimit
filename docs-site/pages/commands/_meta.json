@@ -2,5 +2,6 @@
   "index": "Overview",
   "discover": "discover",
   "inspect": "inspect",
-  "limit": "limit"
+  "limit": "limit",
+  "daemon": "daemon"
 }

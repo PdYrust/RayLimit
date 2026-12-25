@@ -18,10 +18,16 @@ Options:
   --sysconfdir PATH    Configuration root (default: /etc)
   --etc-dir PATH       RayLimit configuration directory (default: SYSCONFDIR/raylimit)
   --share-dir PATH     RayLimit shared metadata directory (default: DATADIR/raylimit)
+  --state-dir PATH     Daemon state directory, where the rules live (default: /var/lib/raylimit)
+  --unit-dir PATH      systemd unit directory (default: SYSCONFDIR/systemd/system)
   --destdir PATH       Staging root for packaging or local validation
   --no-sudo            Do not auto-reexec through sudo
+  --no-service         Do not touch the systemd service
   --skip-checksum      Skip SHA256SUMS verification of the release package
   --help               Show this help
+
+If the systemd service is installed, it is rewritten with the new binary and
+restarted, so the daemon runs the version that was just installed.
 
 Notes:
   Run this script from a new release directory, or pass --package-dir when using
@@ -81,6 +87,16 @@ while [ "$#" -gt 0 ]; do
             RAYLIMIT_SHARE_DIR=$2
             shift 2
             ;;
+        --state-dir)
+            [ "$#" -ge 2 ] || raylimit_die "--state-dir requires a value"
+            RAYLIMIT_STATE_DIR=$2
+            shift 2
+            ;;
+        --unit-dir)
+            [ "$#" -ge 2 ] || raylimit_die "--unit-dir requires a value"
+            RAYLIMIT_UNIT_DIR=$2
+            shift 2
+            ;;
         --destdir)
             [ "$#" -ge 2 ] || raylimit_die "--destdir requires a value"
             DESTDIR=$2
@@ -88,6 +104,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-sudo)
             RAYLIMIT_NO_SUDO=1
+            shift
+            ;;
+        --no-service)
+            RAYLIMIT_INSTALL_SERVICE=0
             shift
             ;;
         --skip-checksum)
@@ -118,6 +138,10 @@ MANIFEST_PATH=$(raylimit_manifest_default_path)
 [ -f "$MANIFEST_PATH" ] || raylimit_die "no existing RayLimit installation manifest found at $MANIFEST_PATH; use install.sh first"
 raylimit_load_manifest "$MANIFEST_PATH"
 raylimit_warn_if_manifest_platform_differs
+# An installation made before the service existed has no unit path in its
+# manifest; the default is right for it.
+[ -z "$RAYLIMIT_MANIFEST_UNIT_PATH" ] || RAYLIMIT_UNIT_DIR=$(dirname "$RAYLIMIT_MANIFEST_UNIT_PATH")
+[ -z "$RAYLIMIT_MANIFEST_STATE_DIR" ] || RAYLIMIT_STATE_DIR=$RAYLIMIT_MANIFEST_STATE_DIR
 
 raylimit_validate_release_package
 PACKAGE_VERSION=$(raylimit_read_package_version)
@@ -126,12 +150,15 @@ BINARY_DEST=$(raylimit_stage_path "$BINDIR/$RAYLIMIT_APP_NAME")
 SHARE_DEST=$(raylimit_stage_path "$RAYLIMIT_SHARE_DIR")
 SCRIPTS_DEST=$(raylimit_stage_path "$RAYLIMIT_SHARE_DIR/scripts")
 ETC_DEST=$(raylimit_stage_path "$RAYLIMIT_ETC_DIR")
+UNIT_TEMPLATE=$(raylimit_require_package_file packaging/raylimit.service)
+UNIT_DEST=$(raylimit_stage_path "$RAYLIMIT_UNIT_DIR/raylimit.service")
 
 raylimit_maybe_reexec_with_sudo \
     "$BINARY_DEST" \
     "$SHARE_DEST" \
     "$SCRIPTS_DEST" \
-    "$ETC_DEST"
+    "$ETC_DEST" \
+    "$UNIT_DEST"
 
 OLD_VERSION=${RAYLIMIT_MANIFEST_VERSION:-unknown}
 raylimit_log "Updating RayLimit from $OLD_VERSION to $PACKAGE_VERSION"
@@ -150,6 +177,19 @@ raylimit_ensure_dir "$SCRIPTS_DEST"
 raylimit_install_file "$(raylimit_require_package_file scripts/update.sh)" "$SCRIPTS_DEST/update.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/uninstall.sh)" "$SCRIPTS_DEST/uninstall.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/installer-common.sh)" "$SCRIPTS_DEST/installer-common.sh" 0755
+WAS_ENABLED=0
+if [ "$RAYLIMIT_INSTALL_SERVICE" = "1" ]; then
+    # Remember whether the daemon was running, so it is left as it was: the
+    # update replaces the unit, which must not start a service the operator
+    # had stopped.
+    if [ -z "$DESTDIR" ] && raylimit_systemctl is-enabled --quiet raylimit.service; then
+        WAS_ENABLED=1
+    fi
+    RAYLIMIT_START_SERVICE=0 raylimit_install_service "$UNIT_TEMPLATE" "$UNIT_DEST" "$BINDIR/$RAYLIMIT_APP_NAME" "$RAYLIMIT_STATE_DIR" $(raylimit_stage_path "$RAYLIMIT_STATE_DIR")
+fi
 raylimit_write_manifest "$MANIFEST_PATH" "$PACKAGE_VERSION"
+if [ "$WAS_ENABLED" = "1" ]; then
+    raylimit_systemctl restart raylimit.service || raylimit_warn "could not restart raylimit.service; run: systemctl restart raylimit.service"
+fi
 
 raylimit_log "Update complete."

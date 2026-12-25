@@ -18,10 +18,18 @@ Options:
   --sysconfdir PATH    Configuration root (default: /etc)
   --etc-dir PATH       RayLimit configuration directory (default: SYSCONFDIR/raylimit)
   --share-dir PATH     RayLimit shared metadata directory (default: DATADIR/raylimit)
+  --state-dir PATH     Daemon state directory, where the rules live (default: /var/lib/raylimit)
+  --unit-dir PATH      systemd unit directory (default: SYSCONFDIR/systemd/system)
   --destdir PATH       Staging root for packaging or local validation
   --no-sudo            Do not auto-reexec through sudo
+  --no-service         Install the command only, without the systemd service
+  --no-start           Install the systemd service but do not enable or start it
   --skip-checksum      Skip SHA256SUMS verification of the release package
   --help               Show this help
+
+The installer enables and starts raylimit.service, so the daemon comes up at
+boot and keeps the stored limits in place. Stop it with --no-service, or
+install it without starting with --no-start.
 EOF
 }
 
@@ -77,6 +85,16 @@ while [ "$#" -gt 0 ]; do
             RAYLIMIT_SHARE_DIR=$2
             shift 2
             ;;
+        --state-dir)
+            [ "$#" -ge 2 ] || raylimit_die "--state-dir requires a value"
+            RAYLIMIT_STATE_DIR=$2
+            shift 2
+            ;;
+        --unit-dir)
+            [ "$#" -ge 2 ] || raylimit_die "--unit-dir requires a value"
+            RAYLIMIT_UNIT_DIR=$2
+            shift 2
+            ;;
         --destdir)
             [ "$#" -ge 2 ] || raylimit_die "--destdir requires a value"
             DESTDIR=$2
@@ -84,6 +102,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-sudo)
             RAYLIMIT_NO_SUDO=1
+            shift
+            ;;
+        --no-service)
+            RAYLIMIT_INSTALL_SERVICE=0
+            shift
+            ;;
+        --no-start)
+            RAYLIMIT_START_SERVICE=0
             shift
             ;;
         --skip-checksum)
@@ -111,18 +137,23 @@ SHARE_DEST=$(raylimit_stage_path "$RAYLIMIT_SHARE_DIR")
 SCRIPTS_DEST=$(raylimit_stage_path "$RAYLIMIT_SHARE_DIR/scripts")
 ETC_DEST=$(raylimit_stage_path "$RAYLIMIT_ETC_DIR")
 MANIFEST_DEST=$(raylimit_manifest_default_path)
+STATE_DEST=$(raylimit_stage_path "$RAYLIMIT_STATE_DIR")
+UNIT_TEMPLATE=$(raylimit_require_package_file packaging/raylimit.service)
+UNIT_DEST=$(raylimit_stage_path "$RAYLIMIT_UNIT_DIR/raylimit.service")
 
 raylimit_maybe_reexec_with_sudo \
     "$BINARY_DEST" \
     "$SHARE_DEST" \
     "$SCRIPTS_DEST" \
-    "$ETC_DEST"
+    "$ETC_DEST" \
+    "$UNIT_DEST"
 
 raylimit_log "Installing RayLimit $PACKAGE_VERSION for $RAYLIMIT_PLATFORM/$RAYLIMIT_ARCH"
 raylimit_log "  package:    $RAYLIMIT_PACKAGE_DIR"
 raylimit_log "  binary:     $BINDIR/$RAYLIMIT_APP_NAME"
 raylimit_log "  share dir:  $RAYLIMIT_SHARE_DIR"
 raylimit_log "  config dir: $RAYLIMIT_ETC_DIR"
+raylimit_log "  state dir:  $RAYLIMIT_STATE_DIR"
 
 raylimit_install_file "$PACKAGE_BINARY" "$BINARY_DEST" 0755
 raylimit_ensure_dir "$SHARE_DEST"
@@ -134,6 +165,11 @@ raylimit_ensure_dir "$SCRIPTS_DEST"
 raylimit_install_file "$(raylimit_require_package_file scripts/update.sh)" "$SCRIPTS_DEST/update.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/uninstall.sh)" "$SCRIPTS_DEST/uninstall.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/installer-common.sh)" "$SCRIPTS_DEST/installer-common.sh" 0755
+if [ "$RAYLIMIT_INSTALL_SERVICE" = "1" ]; then
+    raylimit_install_service "$UNIT_TEMPLATE" "$UNIT_DEST" "$BINDIR/$RAYLIMIT_APP_NAME" "$RAYLIMIT_STATE_DIR" "$STATE_DEST"
+else
+    raylimit_log "  service:    not installed (--no-service)"
+fi
 raylimit_write_manifest "$MANIFEST_DEST" "$PACKAGE_VERSION"
 
 raylimit_log "Install complete."

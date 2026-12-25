@@ -87,6 +87,8 @@ Every request also needs:
 
 ## Dry-Run, Execute, And Missing Observation
 
+With the daemon installed, `--execute` also stores the command as a rule, so the daemon keeps the limit in place for clients who connect later and after a restart. A dry run stores nothing. `--once --execute` runs a limit one time without storing a rule, and `--remove --execute` takes the rule away. See [daemon](daemon).
+
 Dry-run is the default. Add `--execute` only when:
 
 - the report shows a concrete backend path

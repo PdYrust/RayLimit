@@ -62,6 +62,15 @@ raylimit_finalize_layout_defaults() {
     : "${RAYLIMIT_BINARY_PATH:=}"
     : "${RAYLIMIT_NO_SUDO:=0}"
     : "${RAYLIMIT_SKIP_CHECKSUM:=0}"
+    # The daemon's rules live here; systemd's StateDirectory uses the same
+    # path, so the two must agree.
+    : "${RAYLIMIT_STATE_DIR:=/var/lib/raylimit}"
+    : "${RAYLIMIT_UNIT_DIR:=$SYSCONFDIR/systemd/system}"
+    # 1 writes the systemd unit and starts the daemon. 0 installs only the
+    # command, for hosts without systemd or anyone who runs the daemon by
+    # other means.
+    : "${RAYLIMIT_INSTALL_SERVICE:=1}"
+    : "${RAYLIMIT_START_SERVICE:=1}"
 }
 
 raylimit_stage_path() {
@@ -137,6 +146,7 @@ raylimit_validate_release_package() {
     raylimit_require_package_file scripts/update.sh >/dev/null
     raylimit_require_package_file scripts/uninstall.sh >/dev/null
     raylimit_require_package_file scripts/installer-common.sh >/dev/null
+    raylimit_require_package_file packaging/raylimit.service >/dev/null
     raylimit_verify_package_checksums
 }
 
@@ -236,6 +246,11 @@ raylimit_maybe_reexec_with_sudo() {
             DATADIR="$DATADIR" \
             BINDIR="$BINDIR" \
             RAYLIMIT_ETC_DIR="$RAYLIMIT_ETC_DIR" \
+            RAYLIMIT_STATE_DIR="$RAYLIMIT_STATE_DIR" \
+            RAYLIMIT_UNIT_DIR="$RAYLIMIT_UNIT_DIR" \
+            RAYLIMIT_INSTALL_SERVICE="$RAYLIMIT_INSTALL_SERVICE" \
+            RAYLIMIT_START_SERVICE="$RAYLIMIT_START_SERVICE" \
+            RAYLIMIT_KEEP_STATE="${RAYLIMIT_KEEP_STATE:-0}" \
             RAYLIMIT_SHARE_DIR="$RAYLIMIT_SHARE_DIR" \
             RAYLIMIT_PACKAGE_DIR="$RAYLIMIT_PACKAGE_DIR" \
             RAYLIMIT_BINARY_PATH="$RAYLIMIT_BINARY_PATH" \
@@ -297,6 +312,8 @@ raylimit_write_manifest() {
         printf '%s=%s\n' RAYLIMIT_BINARY "$BINDIR/$RAYLIMIT_APP_NAME"
         printf '%s=%s\n' RAYLIMIT_SHARE_DIR "$RAYLIMIT_SHARE_DIR"
         printf '%s=%s\n' RAYLIMIT_ETC_DIR "$RAYLIMIT_ETC_DIR"
+        printf '%s=%s\n' RAYLIMIT_STATE_DIR "$RAYLIMIT_STATE_DIR"
+        printf '%s=%s\n' RAYLIMIT_UNIT_PATH "$RAYLIMIT_UNIT_DIR/raylimit.service"
     } >"$tmp" || {
         rm -f "$tmp"
         raylimit_die "failed to write manifest contents"
@@ -319,6 +336,8 @@ raylimit_load_manifest() {
     RAYLIMIT_MANIFEST_BINARY=
     RAYLIMIT_MANIFEST_SHARE_DIR=
     RAYLIMIT_MANIFEST_ETC_DIR=
+    RAYLIMIT_MANIFEST_STATE_DIR=
+    RAYLIMIT_MANIFEST_UNIT_PATH=
 
     raylimit_require_file "$manifest_path"
     manifest_cr=$(printf '\r')
@@ -349,6 +368,12 @@ raylimit_load_manifest() {
                 ;;
             RAYLIMIT_ETC_DIR)
                 RAYLIMIT_MANIFEST_ETC_DIR=$value
+                ;;
+            RAYLIMIT_STATE_DIR)
+                RAYLIMIT_MANIFEST_STATE_DIR=$value
+                ;;
+            RAYLIMIT_UNIT_PATH)
+                RAYLIMIT_MANIFEST_UNIT_PATH=$value
                 ;;
         esac
     done <"$manifest_path"
@@ -413,4 +438,92 @@ raylimit_find_manifest_for_current_script() {
     fi
 
     return 1
+}
+
+# raylimit_render_unit writes the systemd unit with this install's binary and
+# state directory filled in. The template carries placeholders instead of
+# paths so one file serves every prefix.
+raylimit_render_unit() {
+    template=$1
+    dest=$2
+    binary=$3
+    state_dir=$4
+    tmp=
+    dest_dir=$(dirname "$dest")
+
+    raylimit_ensure_dir "$dest_dir"
+    tmp=$(mktemp "$dest_dir/.raylimit.service.tmp.XXXXXX") || raylimit_die "failed to create temporary unit in $dest_dir"
+    if ! sed -e "s|__RAYLIMIT_BINARY__|$binary|g" -e "s|__RAYLIMIT_STATE_DIR__|$state_dir|g" "$template" >"$tmp"; then
+        rm -f "$tmp"
+        raylimit_die "failed to render the systemd unit from $template"
+    fi
+    if grep -q '__RAYLIMIT_' "$tmp"; then
+        rm -f "$tmp"
+        raylimit_die "the rendered systemd unit still has an unfilled placeholder"
+    fi
+    if ! chmod 0644 "$tmp"; then
+        rm -f "$tmp"
+        raylimit_die "failed to set permissions on the systemd unit"
+    fi
+    if ! mv "$tmp" "$dest"; then
+        rm -f "$tmp"
+        raylimit_die "failed to install the systemd unit at $dest"
+    fi
+}
+
+# raylimit_systemctl runs systemctl only when systemd really is PID 1. In a
+# container, a staging root, or a host with another init system there is
+# nothing to enable, and the unit is simply left in place.
+raylimit_systemctl() {
+    [ -d /run/systemd/system ] || return 1
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl "$@"
+}
+
+# raylimit_install_service renders and installs the unit, then enables and
+# starts it when systemd is running on the host. state_dest is where the
+# state directory is created on disk and state_dir is the path the service
+# will use; they differ only under DESTDIR, where the host must not be
+# touched.
+raylimit_install_service() {
+    template=$1
+    unit_dest=$2
+    binary=$3
+    state_dir=$4
+    state_dest=${5:-$state_dir}
+    unit_name=$(basename "$unit_dest")
+
+    raylimit_ensure_dir "$state_dest"
+    raylimit_render_unit "$template" "$unit_dest" "$binary" "$state_dir"
+    raylimit_log "  service:    $unit_dest"
+
+    # A staging root has no running systemd to talk to, and DESTDIR paths do
+    # not exist on the host anyway.
+    [ -z "$DESTDIR" ] || return 0
+
+    if ! raylimit_systemctl daemon-reload; then
+        raylimit_warn "systemd is not running here; the unit is installed but not enabled"
+        return 0
+    fi
+    if [ "$RAYLIMIT_START_SERVICE" = "1" ]; then
+        if ! raylimit_systemctl enable --now "$unit_name"; then
+            raylimit_warn "could not enable $unit_name; enable it with: systemctl enable --now $unit_name"
+        fi
+    else
+        raylimit_log "  service is installed but not started (RAYLIMIT_START_SERVICE=0)"
+    fi
+}
+
+# raylimit_remove_service stops and disables the daemon, then removes its
+# unit. Removing an installation must not leave a running daemon behind.
+raylimit_remove_service() {
+    unit_dest=$1
+    unit_name=$(basename "$unit_dest")
+
+    if [ -e "$unit_dest" ] || [ -L "$unit_dest" ]; then
+        if [ -z "$DESTDIR" ] && raylimit_systemctl disable --now "$unit_name"; then
+            raylimit_systemctl daemon-reload || true
+        fi
+        raylimit_remove_file_if_present "$unit_dest"
+    fi
 }
