@@ -248,3 +248,64 @@ func headingSlug(line string) (string, bool) {
 	}
 	return strings.Trim(slug.String(), "-"), true
 }
+
+// The release notes live on GitHub and link to the docs site by absolute
+// URL. A URL to a page that does not exist, or to a heading that was
+// renamed, is what every reader who upgrades runs into, so the docs site's
+// own base is resolved against the real pages and headings.
+func TestReleaseNotesLinksResolve(t *testing.T) {
+	notes, err := filepath.Glob(filepath.Join("..", "..", "release-notes", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join("..", "..", "docs-site", "pages")
+	const site = "https://pdyrust.github.io/RayLimit/"
+	headings := map[string]map[string]bool{}
+	pages, _ := filepath.Glob(filepath.Join(root, "**", "*.mdx"))
+	for _, page := range pages {
+		set := map[string]bool{}
+		for _, line := range strings.Split(readFile(t, page), "\n") {
+			if h, ok := headingSlug(line); ok {
+				set[h] = true
+			}
+		}
+		headings[filepath.Clean(page)] = set
+	}
+	link := regexp.MustCompile(`\]\(([^)#\s]+)(#[^)\s]+)?\)`)
+	checked := 0
+	for _, note := range notes {
+		for _, m := range link.FindAllStringSubmatch(readFile(t, note), -1) {
+			target, anchor := m[1], m[2]
+			if !strings.HasPrefix(target, site) {
+				continue
+			}
+			// The site is exported with trailingSlash, so a page is served
+			// from its directory: /limiters/ip/ is limiters/ip.mdx. The URL
+			// in the notes must be the one that is served, not one the host
+			// would have to redirect.
+			rest := strings.TrimPrefix(target, site)
+			if !strings.HasSuffix(rest, "/") && anchor != "" {
+				t.Errorf("%s links to %s: a page on this site ends with a slash, before its anchor", filepath.Base(note), target)
+			}
+			checked++
+			path := strings.TrimSuffix(rest, "/")
+			var resolved string
+			for _, c := range []string{filepath.Join(root, path) + ".mdx", filepath.Join(root, path), filepath.Join(root, path, "index.mdx")} {
+				if info, err := os.Stat(c); err == nil && !info.IsDir() {
+					resolved = c
+					break
+				}
+			}
+			if resolved == "" {
+				t.Errorf("%s links to %s, and the docs have no such page", filepath.Base(note), target)
+				continue
+			}
+			if anchor != "" && !headings[filepath.Clean(resolved)][strings.TrimPrefix(anchor, "#")] {
+				t.Errorf("%s links to %s%s, and that page has no such heading", filepath.Base(note), target, anchor)
+			}
+		}
+	}
+	if len(notes) != 0 && checked == 0 {
+		t.Fatalf("the release notes link nowhere into the docs; was the base URL %s changed?", site)
+	}
+}
