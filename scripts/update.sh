@@ -177,19 +177,42 @@ raylimit_ensure_dir "$SCRIPTS_DEST"
 raylimit_install_file "$(raylimit_require_package_file scripts/update.sh)" "$SCRIPTS_DEST/update.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/uninstall.sh)" "$SCRIPTS_DEST/uninstall.sh" 0755
 raylimit_install_file "$(raylimit_require_package_file scripts/installer-common.sh)" "$SCRIPTS_DEST/installer-common.sh" 0755
-WAS_ENABLED=0
+SERVICE_ACTION=none
 if [ "$RAYLIMIT_INSTALL_SERVICE" = "1" ]; then
-    # Remember whether the daemon was running, so it is left as it was: the
-    # update replaces the unit, which must not start a service the operator
-    # had stopped.
-    if [ -z "$DESTDIR" ] && raylimit_systemctl is-enabled --quiet raylimit.service; then
+    # What becomes of the service depends on what was there before:
+    #   - no service yet: an upgrade from a release that had none. The
+    #     daemon is the point of this release, so it is enabled and started,
+    #     exactly as a fresh install would do. Leaving it disabled would
+    #     hand the operator a daemon that never runs.
+    #   - enabled: restarted, so it runs the binary that was just installed.
+    #   - installed but stopped: left stopped. The operator stopped it.
+    HAD_SERVICE=0
+    WAS_ENABLED=0
+    raylimit_service_exists raylimit.service && HAD_SERVICE=1
+    if [ "$HAD_SERVICE" = "1" ] && raylimit_service_is_enabled raylimit.service; then
         WAS_ENABLED=1
     fi
+    if [ "$HAD_SERVICE" = "0" ] || [ "$WAS_ENABLED" = "1" ]; then
+        RAYLIMIT_START_SERVICE=1
+        SERVICE_ACTION=start
+    else
+        RAYLIMIT_START_SERVICE=0
+        SERVICE_ACTION=leave-stopped
+    fi
+    # Install the unit without touching the running one, then act on the
+    # decision below: a unit swapped under a running daemon is not picked
+    # up until a restart.
     RAYLIMIT_START_SERVICE=0 raylimit_install_service "$UNIT_TEMPLATE" "$UNIT_DEST" "$BINDIR/$RAYLIMIT_APP_NAME" "$RAYLIMIT_STATE_DIR" $(raylimit_stage_path "$RAYLIMIT_STATE_DIR")
 fi
 raylimit_write_manifest "$MANIFEST_PATH" "$PACKAGE_VERSION"
-if [ "$WAS_ENABLED" = "1" ]; then
-    raylimit_systemctl restart raylimit.service || raylimit_warn "could not restart raylimit.service; run: systemctl restart raylimit.service"
+if [ "$SERVICE_ACTION" = "start" ]; then
+    if raylimit_systemctl enable --now raylimit.service && raylimit_systemctl restart raylimit.service; then
+        raylimit_log "  service is enabled and running the new version"
+    else
+        raylimit_warn "could not (re)start raylimit.service; run: systemctl enable --now raylimit.service"
+    fi
+elif [ "$SERVICE_ACTION" = "leave-stopped" ]; then
+    raylimit_log "  service was stopped before the update and is left stopped"
 fi
 
 raylimit_log "Update complete."

@@ -73,11 +73,26 @@ raylimit_finalize_layout_defaults() {
     : "${RAYLIMIT_START_SERVICE:=1}"
 }
 
+# raylimit_strip_destdir removes a leading DESTDIR from a path, so a caller
+# that passes the staged path instead of the logical one does not end up
+# with DESTDIR twice.
+raylimit_strip_destdir() {
+    path=$1
+    if [ -n "$DESTDIR" ] && [ "$DESTDIR" != "/" ]; then
+        case "$path" in
+            "$DESTDIR"/*)
+                path=${path#"$DESTDIR"}
+                ;;
+        esac
+    fi
+    printf '%s\n' "$path"
+}
+
 raylimit_stage_path() {
     logical_path=$1
     case "$logical_path" in
         /*)
-            printf '%s%s\n' "$DESTDIR" "$logical_path"
+            printf '%s%s\n' "$DESTDIR" "$(raylimit_strip_destdir "$logical_path")"
             ;;
         *)
             if [ -n "$DESTDIR" ]; then
@@ -485,6 +500,9 @@ raylimit_systemctl() {
 # state directory is created on disk and state_dir is the path the service
 # will use; they differ only under DESTDIR, where the host must not be
 # touched.
+#
+# It always ends by saying what became of the service. An operator who has
+# just upgraded must not be left to guess whether a daemon is now running.
 raylimit_install_service() {
     template=$1
     unit_dest=$2
@@ -499,19 +517,37 @@ raylimit_install_service() {
 
     # A staging root has no running systemd to talk to, and DESTDIR paths do
     # not exist on the host anyway.
-    [ -z "$DESTDIR" ] || return 0
+    if [ -n "$DESTDIR" ]; then
+        raylimit_log "  service is installed in the staging root and not enabled here"
+        return 0
+    fi
 
     if ! raylimit_systemctl daemon-reload; then
         raylimit_warn "systemd is not running here; the unit is installed but not enabled"
         return 0
     fi
     if [ "$RAYLIMIT_START_SERVICE" = "1" ]; then
-        if ! raylimit_systemctl enable --now "$unit_name"; then
+        if raylimit_systemctl enable --now "$unit_name"; then
+            raylimit_log "  service is enabled and started; the daemon comes up at boot"
+        else
             raylimit_warn "could not enable $unit_name; enable it with: systemctl enable --now $unit_name"
         fi
     else
-        raylimit_log "  service is installed but not started (RAYLIMIT_START_SERVICE=0)"
+        raylimit_log "  service is installed but not started; start it with: systemctl enable --now $unit_name"
     fi
+}
+
+# raylimit_service_is_enabled reports whether the unit is enabled on this
+# host. False when systemd is not running or DESTDIR is set.
+raylimit_service_is_enabled() {
+    [ -z "$DESTDIR" ] || return 1
+    raylimit_systemctl is-enabled --quiet "$1"
+}
+
+# raylimit_service_exists reports whether the unit file is installed on
+# this host, which is not the same as the one in a staging root.
+raylimit_service_exists() {
+    [ -z "$DESTDIR" ] && [ -e "/etc/systemd/system/$1" ]
 }
 
 # raylimit_remove_service stops and disables the daemon, then removes its
