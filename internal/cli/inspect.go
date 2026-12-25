@@ -52,11 +52,42 @@ func (s inspectSelection) Validate() error {
 	return nil
 }
 
+// runtimeMatchesName reports whether a runtime is the one --name asked for.
+//
+// Two Xrays on one server are both named "xray", so the name alone cannot
+// tell them apart. What can is stable across restarts: the config each one
+// runs, and the binary it runs. So --name accepts any of the three, matched
+// exactly. A path is never matched as a prefix: /etc/xray/config.json must
+// not select a runtime running /etc/xray/config.json.bak.
+func runtimeMatchesName(target discovery.RuntimeTarget, name string) bool {
+	// The binary's basename is deliberately not matched: every Xray on the
+	// host is called "xray", so it cannot select one and would only make an
+	// otherwise precise selector ambiguous.
+	if target.Identity.Name == name {
+		return true
+	}
+	candidates := []string{}
+	if target.HostProcess != nil {
+		candidates = append(candidates, target.HostProcess.ExecutablePath)
+		candidates = append(candidates, target.HostProcess.ResolvedConfigPaths...)
+		candidates = append(candidates, target.HostProcess.ConfigPaths...)
+	}
+	if target.DockerContainer != nil {
+		candidates = append(candidates, target.DockerContainer.Name, target.DockerContainer.ID)
+	}
+	for _, candidate := range candidates {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (s inspectSelection) matches(target discovery.RuntimeTarget) bool {
 	if s.Source != "" && target.Source != s.Source {
 		return false
 	}
-	if s.Name != "" && target.Identity.Name != s.Name {
+	if s.Name != "" && !runtimeMatchesName(target, s.Name) {
 		return false
 	}
 	if s.PID != 0 {

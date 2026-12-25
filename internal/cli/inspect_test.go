@@ -487,3 +487,45 @@ func TestRunHelpForInspectCommandShowsSelectionOptions(t *testing.T) {
 func dockerlessAPIDetector() discovery.APICapabilityDetector {
 	return discovery.NewAPICapabilityDetectorWithContainerCLI("docker", discovery.WithoutDockerInspect())
 }
+
+// Two Xrays on one server are both named "xray", so --name xray cannot tell
+// them apart and the daemon, rightly refusing to guess, skips every rule.
+// What does tell them apart is stable across restarts: the config each one
+// runs, and the binary it runs. --name matches those as well as the name.
+func TestInspectSelectionNameMatchesConfigPathOrBinary(t *testing.T) {
+	targets := []discovery.RuntimeTarget{
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray", Binary: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 1, ExecutablePath: "/usr/local/bin/xray", ResolvedConfigPaths: []string{"/etc/xray/config.json"}}},
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray", Binary: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 2, ExecutablePath: "/opt/fork/xray", ResolvedConfigPaths: []string{"/var/lib/marzban/config.json"}}},
+		{Source: discovery.DiscoverySourceDockerContainer, Identity: discovery.RuntimeIdentity{Name: "marzban-xray", Binary: "xray"},
+			DockerContainer: &discovery.DockerContainerCandidate{ID: "abc123", Name: "marzban-xray"}},
+	}
+	selectByName := func(name string) int {
+		selection := inspectSelection{Name: name}
+		return len(filterInspectionTargets(targets, selection))
+	}
+	for name, want := range map[string]int{
+		"xray":                         2, // both host xrays: the name alone is ambiguous
+		"/etc/xray/config.json":        1, // the config path tells them apart
+		"/var/lib/marzban/config.json": 1,
+		"/usr/local/bin/xray":          1, // so does the binary path
+		"/opt/fork/xray":               1,
+		"marzban-xray":                 1, // container name, as before
+		"nothing-here":                 0,
+	} {
+		if got := selectByName(name); got != want {
+			t.Errorf("--name %q selected %d runtime(s), want %d", name, got, want)
+		}
+	}
+	// A path that is a prefix of another must not match it.
+	withPrefix := []discovery.RuntimeTarget{
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 3, ResolvedConfigPaths: []string{"/etc/xray/config.json"}}},
+		{Source: discovery.DiscoverySourceHostProcess, Identity: discovery.RuntimeIdentity{Name: "xray"},
+			HostProcess: &discovery.HostProcessCandidate{PID: 4, ResolvedConfigPaths: []string{"/etc/xray/config.json.bak"}}},
+	}
+	if got := len(filterInspectionTargets(withPrefix, inspectSelection{Name: "/etc/xray/config.json"})); got != 1 {
+		t.Fatalf("a config path matched %d runtimes; it must be exact, not a prefix", got)
+	}
+}
