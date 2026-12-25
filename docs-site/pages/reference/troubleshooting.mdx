@@ -167,7 +167,7 @@ Those paths need cleaner runtime evidence before live execution becomes safe.
 
 ## Traffic Loss: The `Buffer` Section Of `limit`
 
-Your server reaches the origin fast; the client is on a slow mobile link. Xray pulls data at the server's speed and holds whatever the client has not received yet, about 2.5 MB per connection by default. If the client drops, that traffic is gone: you paid for it and nobody used it. Measured on a real link, this is where most of the loss comes from, not from the rate limit itself.
+Your server reaches the origin fast; the client is on a slow mobile link. Xray pulls data at the server's speed and holds whatever the client has not received yet, about 2.5 MB per connection by default. If the client drops, that traffic is gone: you paid for it and nobody used it. This is where most of the loss comes from, not from the rate limit itself. [Traffic Loss](../core-concepts/traffic-loss) explains the mechanism; this section is what to do.
 
 `limit --inbound <tag>` reads the inbound's config and reports one of three things:
 
@@ -229,4 +229,43 @@ After you change the config, run the same `limit --inbound` command again. It re
 ### Why RayLimit Does Not Write The Config
 
 Panels rebuild the Xray config from their own database, so a change written into the file would be overwritten on the next user edit. RayLimit reads the config and shows the snippet instead, which works with every panel. If your panel has a place for custom `streamSettings` per inbound, put the snippet there so it survives.
+
+## `daemon --once` Reports Every Rule As `skipped` With `ambiguous`
+
+There is more than one Xray on the server and the rule does not say which one it is about. The daemon will not pick one for you: shaping a guess could throttle the wrong Xray. The report lists, for each runtime, a `--name` value that selects exactly it:
+
+```text
+runtime: ambiguous: 2 runtimes found; a rule without --name is skipped, name one with --name and one of: /etc/xray/config.json  /var/lib/marzban/config.json
+```
+
+Re-run the limit with one of those values. It replaces the stored rule:
+
+```bash
+sudo raylimit limit --name /var/lib/marzban/config.json --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+Every host Xray is named `xray`, so `--name xray` does not tell them apart; the config path does, and it stays the same across a restart. See [Runtime Targeting](../core-concepts/runtime-targeting).
+
+## `daemon --once` Reports `no runtime found`
+
+No Xray process is running. The daemon keeps checking on every pass and applies the rules as soon as one starts; nothing needs to be done unless Xray was expected to be up. If it is up and still not found, it is a fork with a non-xray binary name: see [Runtime Targeting](../core-concepts/runtime-targeting#binary-detection-and-resolution).
+
+## A Limit Is Still There After The Rule Was Removed From The File
+
+If `rules.json` was edited by hand, the daemon stops applying the rule but does not know to take the limit away. Remove it the usual way, which does both:
+
+```bash
+sudo raylimit limit --pid 4242 --inbound in-10m --per-ip --device eth0 --direction download --remove --execute
+```
+
+## `raylimit.service` Is `failed`
+
+The daemon exited and systemd did not bring it back. Read why:
+
+```bash
+sudo journalctl -u raylimit.service -n 50
+sudo raylimit daemon --once
+```
+
+The unit restarts the daemon on failure, so a service that stays failed is one that keeps failing on start, most often a corrupt rules file, which the daemon refuses rather than read as empty.
 

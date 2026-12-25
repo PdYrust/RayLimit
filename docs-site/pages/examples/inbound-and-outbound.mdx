@@ -59,3 +59,21 @@ sudo raylimit limit --pid 1234 --outbound proxy-out --device eth0 --direction up
 - ambiguous listener or mark evidence
 - host state that is not comparable enough for safe live mutation
 - a no-op result when the selected managed state is already correct
+
+## Keep It In Place
+
+Every sequence above applies a limit once. To make it stay, add `--execute` and let the daemon keep it. The installer has already started `raylimit.service`.
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+sudo raylimit daemon --once
+```
+
+The first command limits every user of `in-10m` who is online now and stores the limit as a rule. From then on a user who connects is limited within a few seconds, a user who leaves has the limit released, and both are still true after Xray or the server restarts. The second command shows what the daemon did on its last pass.
+
+To stop keeping it:
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --remove --execute
+```
+

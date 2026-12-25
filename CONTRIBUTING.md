@@ -54,6 +54,9 @@ Each global override flag has a `RAYLIMIT_` environment fallback. The flag wins;
 | `RAYLIMIT_NFT_BINARY` | `--nft-binary` | `nft` binary path |
 | `RAYLIMIT_LOG_LEVEL` | `--log-level` | `error\|warn\|info\|debug` (default `error`) |
 | `RAYLIMIT_SKIP_PRIVILEGE_CHECK` | `--skip-privilege-check` (`limit`) | Trust `CAP_NET_ADMIN`; real `tc` still enforces `EPERM` |
+| `RAYLIMIT_DAEMON_INTERVAL` | `--interval` (`daemon`) | Time between passes (default `5s`, minimum `500ms`) |
+| `RAYLIMIT_STATE_DIR` | — (`limit`, `daemon`) | Where the daemon's rules live (default `/var/lib/raylimit`) |
+| `RAYLIMIT_RULES_FILE` | `--rules` (`daemon`) | The rules file itself; overrides the path derived from `RAYLIMIT_STATE_DIR` |
 | `RAYLIMIT_SKIP_CHECKSUM` | `--skip-checksum` (installer scripts) | Bypass `SHA256SUMS` verification |
 | `RAYLIMIT_TEST_XRAY_BINARY` | — (tests only) | Path to a real `xray` executable for the live tests (see below) |
 
@@ -63,7 +66,7 @@ Most of the suite is hermetic: every `xray`, `tc`, `nft`, and `docker` call is s
 
 Two tiers exist:
 
-- **Live Xray tests** (`internal/xraytest`, `internal/discovery/live_xray_test.go`, `internal/cli/live_limit_test.go`). They start a real Xray-core on loopback with kernel-chosen ports, drive a SOCKS5 client through it, and never touch `tc` or `nft`. They need only a real `xray` binary.
+- **Live Xray tests** (`internal/xraytest`, `internal/discovery/live_xray_test.go`, `internal/cli/live_*_test.go`). They start a real Xray-core on loopback with kernel-chosen ports, drive a SOCKS5 or VLESS client through it, and never run a shaping `tc` command. They need only a real `xray` binary.
 - **Live execution tests** (`internal/cli/live_execute_test.go`). They run `raylimit limit --execute` with the real `tc` binary and measure actual throughput on `lo`. Because they shape `lo`, they run only as root inside a pristine network namespace whose kernel provides `htb`, and skip everywhere else.
 
 Both tiers skip when their prerequisites are missing, which is the case in CI. To run them locally, point them at an Xray executable:
@@ -88,9 +91,31 @@ A missing binary or sandbox must only ever skip. A live test that fails is a rea
 When adding one:
 
 - Put reusable process plumbing in `internal/xraytest` rather than in the test file.
-- Assert on values Xray really produces. `internal/xraytest`'s own tests pin those values (for example, the `user>>><email>>>online` record shape and that a `127.0.0.1` client is never reported online); extend them if you rely on a new one.
+- Assert on values Xray really produces. `internal/xraytest`'s own tests pin those values; extend them if you rely on a new one.
 - Make the client connect from `127.0.0.2`, not `127.0.0.1`. Xray ignores a client whose source address is exactly `127.0.0.1`, so such a test would pass vacuously or fail misleadingly.
+- **Discover through a provider that reports only the Xray the test started.** Other tests in the package run their own Xray at the same time. A test that discovers through `/proc` sees all of them, and anything that refuses to pick one of several runtimes then skips. `daemon_test_helpers_test.go` has `singleRuntimeProvider` for this.
+- **Read a queue or a process only once it has settled, not after a fixed sleep.** Under a full parallel run Xray can take a moment to start; a fixed sleep reads a half-filled queue and calls it the steady state. `xraytest.settleQueued` waits for the value to stop growing.
+- **Never run `raylimit daemon` without `--once` from a test.** It loops until stopped.
 - Before trusting a new live test, confirm it fails against the behaviour it guards. A test that passes both before and after a fix proves nothing.
+
+### Values Xray Pins, Not Assumptions
+
+Several live tests exist because Xray behaves in a way that is easy to get wrong, and a wrong assumption there is silent:
+
+- An online user is reported as a stats record, `user>>>alice>>>online`, not as the email.
+- Online tracking is a policy setting, `policy.levels.<n>.statsUserOnline`. The `StatsUserOnline` API service alone reports nobody.
+- `sockopt.customSockopt` is accepted with a wrong shape and then never applied. `system` must be exactly `linux`, `network` exactly `tcp`, and `level` and `opt` must be numbers. `"Linux"`, `"IPPROTO_TCP"` or any padding all look like a valid config and do nothing.
+- `TCP_NOTSENT_LOWAT` on an inbound bounds the queue for a slow client without costing throughput. `SO_SNDBUF` does not: it throttles.
+- For upload, the cap has to be on the outbound as well; one on the inbound alone does not reach the socket upload leaves on.
+- `inbounduser` works for VLESS, VMess and Trojan only; a SOCKS inbound is not a user manager.
+
+If a change depends on one of these, change the test that pins it first, and say why.
+
+## Tests For The systemd Unit
+
+`internal/cli/service_unit_test.go` reads `packaging/raylimit.service` and locks what makes the daemon able to see Xray (the capabilities it keeps) and what keeps it contained (the sandbox directives), plus its restart and stop behaviour. Where `systemd-analyze` is installed it also lets systemd verify the unit.
+
+The unit's restrictions were found by running the service for real, not by reading documentation. If you tighten it, do that too: install with `scripts/install.sh`, start an Xray as another user from a directory only that user can read, and confirm `sudo raylimit daemon --once` still reports the rule as kept rather than failed. Then `scripts/uninstall.sh` to clean up.
 
 ## Adding a New Xray-Family Binary To Detection
 

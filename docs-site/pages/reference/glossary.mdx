@@ -103,3 +103,32 @@ The property that re-applying an already-satisfied limit makes no destructive ch
 ## Plain-Text tc Fallback
 
 RayLimit prefers JSON (`tc -j` / `nft -j`) output but auto-detects when a binary ignores the flag and emits plain text, falling back to a plain-text parser. This keeps state inspection working on hosts whose `tc`/`nft` lack JSON support.
+
+## Rule
+
+A `limit` command that was run with `--execute`, kept in the rules file so the daemon can run it again. A rule is the command's own arguments without `--pid` or `--container`, which change on every restart. `--remove --execute` takes the rule away; `--once --execute` runs a limit without making one.
+
+## Daemon
+
+`raylimit daemon`. It re-runs every stored rule on an interval so a rule means "this should be so" rather than "this was so once". The installer runs it as `raylimit.service`. See [daemon](/commands/daemon).
+
+## Pass
+
+One round of the daemon: read the rules, find the Xray runtime, apply each rule, and release the limit of any client that went offline. A rule is reported as applied, already in place, skipped or failed.
+
+## Released
+
+A limit the daemon took away because its client is no longer online, so `tc` does not fill up with classes nobody uses.
+
+## Queued-Data Cap
+
+A `TCP_NOTSENT_LOWAT` socket option on an inbound, which bounds the data Xray holds for a slow client. The `Buffer` section of a `limit --inbound` report says whether an inbound has one. For upload the outbounds need it too.
+
+## Traffic Loss
+
+Data the server pulled from the origin that the client never received, because the client was slow or dropped. It is paid for and not used. Most of it sits in the queue the queued-data cap bounds.
+
+## Service
+
+`raylimit.service`, the systemd unit the installer enables so the daemon starts at boot and is restarted if it exits.
+

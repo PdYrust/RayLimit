@@ -6,14 +6,14 @@
 
 ```bash
 raylimit limit (--ip <ip|all> | --inbound <tag> | --outbound <tag>) \
-  [--ip-aggregation shared|per_ip] \
+  [--ip-aggregation shared|per_ip] [--per-ip] \
   --device <device> \
   --direction upload|download \
   [--rate <bytes-per-second> | --unlimited | --remove] \
   [--source host_process|docker_container] \
   (--pid <pid> | --container <id-or-name> | --name <name>) \
-  [--execute] \
-  [--allow-missing-tc-state] \
+  [--execute] [--once] \
+  [--allow-missing-tc-state] [--skip-privilege-check] \
   [--format text|json]
 ```
 
@@ -29,7 +29,17 @@ These overrides are set on the root command, before the subcommand, and apply to
 | `--nft-binary <path>` | `RAYLIMIT_NFT_BINARY` | Use this `nft` for every rule RayLimit adds or removes |
 | `--log-level <level>` | `RAYLIMIT_LOG_LEVEL` | Diagnostic verbosity: `error\|warn\|info\|debug` (default `error`) |
 
-The `limit`-specific flags are `--execute`, `--allow-missing-tc-state`, `--format`, and `--skip-privilege-check` (env `RAYLIMIT_SKIP_PRIVILEGE_CHECK`). `--skip-privilege-check` skips the up-front privilege check and trusts `CAP_NET_ADMIN`; real `tc` commands still enforce `EPERM`.
+The `limit`-specific flags:
+
+| Flag | Meaning |
+| ---- | ------- |
+| `--per-ip` | With `--inbound <tag>`: limit every user of that inbound separately, each at the requested rate |
+| `--execute` | Perform the plan for real, and store the command as a rule for the daemon |
+| `--once` | With `--execute`: run one time and store no rule, for a limit that is meant to be temporary |
+| `--remove` | Take the limit away; with `--execute`, take its rule away too |
+| `--allow-missing-tc-state` | Allow live execution when `tc` state could not be observed first |
+| `--skip-privilege-check` | Skip the up-front privilege check and trust `CAP_NET_ADMIN` (env `RAYLIMIT_SKIP_PRIVILEGE_CHECK`); real `tc` commands still enforce `EPERM` |
+| `--format text\|json` | Render the report as text or JSON (default `text`) |
 
 ## What `limit` Actually Does
 
@@ -48,7 +58,7 @@ That is why the command can legitimately produce apply, no-op, remove, replace, 
 Exactly one limiter family must be selected:
 
 - `--ip <ip|all>`
-- `--inbound <tag>`
+- `--inbound <tag>`, or `--inbound <tag> --per-ip` for every user of that inbound
 - `--outbound <tag>`
 
 Exactly one runtime must also be selected:
@@ -80,14 +90,20 @@ Every request also needs:
 
 | Target shape                 | Flags                                            | Meaning                                                              | Concrete backend truth                                                                           |
 | ---------------------------- | ------------------------------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| shared all-IP baseline       | `--ip all` or `--ip all --ip-aggregation shared` | one runtime-local shared baseline for the selected direction         | concrete through one direct `matchall` attachment                                                |
+| shared all-IP baseline       | `--ip all` or `--ip all --ip-aggregation shared` | one runtime-local shared baseline for the selected direction         | concrete through a filter keyed on the runtime's socket mark; refused without a usable mark |
 | evidence-expanded all-IP set | `--ip all --ip-aggregation per_ip`               | expand the current live client IP set into concrete specific-IP work | concrete only after live Xray-backed client IP evidence expands into usable specific IP subjects |
 
 `per_ip` applies only to `--ip all`. It does not create an unlimited exception form. Specific unlimited behavior remains `--ip <ip> --unlimited`.
 
+The shared baseline needs the runtime to carry a socket mark, `streamSettings.sockopt.mark` on its client inbounds. Without one, `--execute` is refused with a message that says what to add, because the only filter `tc` could install without a mark is one that shapes the whole device, including every other service on it. See [Limiters › IP › The Socket Mark Requirement](../limiters/ip#the-socket-mark-requirement).
+
+`--per-ip` is the inbound form of the same idea: where `--ip all --ip-aggregation per_ip` limits every client IP visible on the runtime, `--inbound <tag> --per-ip` limits every user of one inbound. See [Limiters › Inbound](../limiters/inbound#per-user-limits-within-one-inbound).
+
 ## Dry-Run, Execute, And Missing Observation
 
-With the daemon installed, `--execute` also stores the command as a rule, so the daemon keeps the limit in place for clients who connect later and after a restart. A dry run stores nothing. `--once --execute` runs a limit one time without storing a rule, and `--remove --execute` takes the rule away. See [daemon](daemon).
+With the daemon installed, `--execute` also stores the command as a rule, so the daemon keeps the limit in place for clients who connect later and after a restart. A dry run stores nothing. `--once --execute` runs a limit one time without storing a rule, and `--remove --execute` takes the rule away.
+
+The stored rule is the command without `--pid` or `--container`: a pid changes on every restart, so a rule pinned to one would go stale. The daemon finds the runtime afresh on every pass. A rule may say `--name` when the server has more than one Xray. See [daemon](daemon).
 
 Dry-run is the default. Add `--execute` only when:
 
@@ -171,7 +187,9 @@ These sections tell you whether execution was blocked, whether commands were act
 
 ### Buffer
 
-With `--inbound`, the report ends with a `Buffer` section. It says whether that inbound caps the data Xray queues for a slow client. See [Traffic Loss](../reference/troubleshooting#traffic-loss-the-buffer-section-of-limit) for what it means and what to do about it.
+With `--inbound`, the report ends with a `Buffer` section. It says whether that inbound caps the data Xray queues for a slow peer, and prints the config that adds the cap when it does not. It reads the Xray config; it never writes it.
+
+For `--direction download` the inbound's own cap is what matters. For `--direction upload` the data leaves Xray on an outbound socket, so the upload is only reported as capped when the inbound and every outbound carry the cap; if an outbound does not, the report names it and prints a second snippet. See [Traffic Loss](../reference/troubleshooting#traffic-loss-the-buffer-section-of-limit).
 
 ## High-Value Examples
 
@@ -215,6 +233,18 @@ Inbound dry-run:
 
 ```bash
 sudo raylimit limit --pid 1234 --inbound api-in --device eth0 --direction upload --rate 2048
+```
+
+Every user of one inbound at their own speed, executed and kept by the daemon:
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+A one-time limit that the daemon will not keep:
+
+```bash
+sudo raylimit limit --pid 1234 --ip 203.0.113.30 --device eth0 --direction upload --rate 1024 --execute --once
 ```
 
 Outbound live execution:

@@ -17,7 +17,7 @@
   <a href="https://t.me/PdYrust"><img src="https://img.shields.io/badge/Telegram-%40PdYrust-229ED9?logo=telegram&logoColor=white" alt="Telegram channel"></a>
 </p>
 
-RayLimit is a Linux CLI for discovering Xray runtimes, inspecting runtime state, and applying guarded speed limiters with dry-run-first workflows.
+RayLimit is a Linux CLI for discovering Xray runtimes, inspecting runtime state, and applying guarded speed limiters with dry-run-first workflows. A daemon keeps applied limits in place, so a limit means "this should be so" rather than "this was so once".
 
 The implemented speed limiter families are validated and actively developed. Their concrete execution scopes depend on the runtime evidence and selectors available on the host.
 
@@ -42,13 +42,19 @@ sudo ./scripts/install.sh
 
 The installer verifies the release `SHA256SUMS` before copying anything into place and refuses to continue if a file does not match. Pass `--skip-checksum` to bypass verification (not recommended). `update.sh` performs the same check.
 
+The installer also enables and starts `raylimit.service`, the daemon that keeps your limits in place. To install the command without it, pass `--no-service`; to install it without starting it, `--no-start`.
+
 ## Recent Changes
 
 Highlights since the previous release line. See the [documentation hub](https://pdyrust.github.io/RayLimit/) for details.
 
 - **Sanaei-fork support.** Discovery recognizes `sanaei*` fork binaries in addition to vanilla `xray`/`xray-core`. When a fork's `StatsUserOnline` service is not enabled, live session queries now report a clear, actionable error instead of a silent "no sessions".
 - **Plain-text `tc`/`nft` fallback.** State parsing works on hosts whose `tc` or `nft` ignore JSON (`-j`) output and on hosts whose `tc` prints malformed JSON (iproute2 5.15, Ubuntu 22.04), falling back to plain text automatically.
-- **A daemon that keeps limits in place.** `limit --execute` stores the limit as a rule, and `raylimit daemon` re-applies the stored rules every few seconds: clients who connect later are limited, limits survive a restart of Xray or the server, and the limit of a client that goes offline is released. The installer enables it as `raylimit.service`.
+- **A daemon that keeps limits in place.** `limit --execute` stores the limit as a rule, and `raylimit daemon` re-applies the stored rules every few seconds: clients who connect later are limited, limits survive a restart of Xray or the server, and the limit of a client that goes offline is released. The installer enables it as `raylimit.service`, which systemd restarts if it exits. The daemon never guesses: with no Xray running, or more than one, it skips the rule and the report says why and what to write.
+- **Each user of an inbound at their own speed.** `limit --inbound <tag> --per-ip` asks Xray who is on that inbound and gives every user a separate limit at the requested rate. Users of other inbounds are not touched. Needs a protocol with a user list (VLESS, VMess, Trojan) and online tracking.
+- **See where traffic is lost.** The server reaches the origin fast and the client is slow, so Xray queues about 2.5 MB per connection that the client has not received; if the client drops, that traffic is paid for and never used. The `Buffer` section of a `limit --inbound` report says whether the inbound caps that queue, and prints the per-inbound config that adds the cap when it does not. For upload it checks the outbounds too. One value, `32768`, suits every speed and does not cost throughput.
+- **`--name` tells two Xrays apart.** Every Xray on a host is named `xray`. `--name` now also matches the config a runtime runs or the binary it runs, which stay the same across a restart.
+- **One API call to see who is online.** Observing sessions asked Xray once per online user; at 60 users that took half a second. It is one call now, about 10 ms whatever the count, with the same evidence.
 - **Idempotent re-apply.** Re-applying a limit against an already-managed device preserves existing sibling classes and filters instead of tearing the tree down, with an execution-time recovery backstop.
 - **Binary-override flags.** `--xray-binary`, `--tc-binary`, `--nft-binary`, and `--container-cli` (each with a `RAYLIMIT_*` env equivalent) let you point RayLimit at non-standard binaries.
 - **Checksum-verified install.** `install.sh` and `update.sh` verify the packaged `SHA256SUMS`.
@@ -62,7 +68,7 @@ Highlights since the previous release line. See the [documentation hub](https://
 | Speed limiter | Current release truth                                                                                                                                                                                |
 | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ip`          | Validated and concrete for a runtime-local `--ip all` baseline, specific per-IP overrides, and specific per-IP unlimited exceptions, including native IPv6 within the current attachment assumptions |
-| `inbound`     | Validated and concrete when readable runtime configuration proves one concrete TCP listener for the selected inbound tag                                                                             |
+| `inbound`     | Validated and concrete when readable runtime configuration proves one concrete TCP listener for the selected inbound tag. With `--per-ip`, each user of that inbound is limited separately |
 | `outbound`    | Validated and concrete when readable runtime configuration proves one unique non-zero outbound socket mark without proxy indirection                                                                 |
 
 ## Common Commands
@@ -73,7 +79,12 @@ raylimit discover
 raylimit --xray-binary /opt/fork/stealth-fork-amd64 discover
 raylimit inspect --pid 1234
 raylimit limit --pid 1234 --inbound api-in --device eth0 --direction upload --rate 2048
+raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+raylimit daemon --once
+systemctl status raylimit.service
 ```
+
+The `--execute` command limits every user of `in-10m` at 10 Mbps and stores the limit as a rule. The daemon keeps it from there: a user who connects later is limited, and the limit is still there after a restart. `raylimit daemon --once` shows what the daemon would do right now without starting it.
 
 ## Global Flags
 
@@ -89,7 +100,9 @@ Place global flags **before** the subcommand (`raylimit --xray-binary /path disc
 | `--nft-binary <path>`   | `RAYLIMIT_NFT_BINARY`     | Override the `nft` binary path                                           |
 | `--log-level <level>`   | `RAYLIMIT_LOG_LEVEL`      | Diagnostic verbosity: `error\|warn\|info\|debug` (default `error`)       |
 
-The `limit` command additionally accepts `--skip-privilege-check` (env `RAYLIMIT_SKIP_PRIVILEGE_CHECK`) to skip the up-front privilege check and trust `CAP_NET_ADMIN`; real `tc` commands still enforce `EPERM`.
+The `daemon` command takes `--interval` (env `RAYLIMIT_DAEMON_INTERVAL`, default `5s`). The daemon's rules live in `RAYLIMIT_STATE_DIR` (default `/var/lib/raylimit`), which `limit --execute` writes to as well.
+
+The `limit` command additionally accepts `--skip-privilege-check` (env `RAYLIMIT_SKIP_PRIVILEGE_CHECK`) to skip the up-front privilege check and trust `CAP_NET_ADMIN`; real `tc` commands still enforce `EPERM`. `--once` with `--execute` applies a limit one time without storing a rule.
 
 ## Documentation
 

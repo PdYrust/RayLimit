@@ -1,0 +1,82 @@
+# Traffic Loss
+
+A speed limit sets how fast a client downloads. It does not stop the server pulling more than the client has received, and that difference is traffic you pay for and the client never uses.
+
+## Where It Comes From
+
+Your server reaches the origin fast. The client is on a mobile link, or far away, or both. Xray fetches from the origin at the server's speed and writes toward the client at the client's. Whatever it has fetched but not yet sent waits in a queue.
+
+On a default Xray that queue is about 2.5 MB per connection. It is not a bug: TCP is allowed to keep that much in flight so the link stays full. It becomes a loss when the connection ends before the queue drains: the client drops, switches network, or closes the app, and everything still queued is gone.
+
+A hundred clients dropping with a full queue is a quarter of a gigabyte. On a busy server this is where most of the waste is, far more than any rate limit causes.
+
+## What Stops It
+
+A socket option, `TCP_NOTSENT_LOWAT`, on the inbound. It tells Xray earlier that data is still waiting, so Xray stops reading from the origin until the client has taken more. With it the queue is tens of kilobytes instead of megabytes.
+
+It does not cost throughput. It does not shrink the TCP window; it only bounds what has been fetched ahead of the client. Measured on a real Xray, the same transfer takes the same time with the cap at 32 KB, 128 KB or 512 KB, while the data held for a stalled client falls from 2.5 MB to about 25 KB.
+
+```text
+cap            data held for a client reading nothing
+none           2,510,586 bytes
+32 KB             24,384 bytes
+128 KB            33,600 bytes
+```
+
+`SO_SNDBUF` is a different option and does throttle: a hard 8 KB buffer made the same transfer ten times slower. Use `TCP_NOTSENT_LOWAT`, never `SO_SNDBUF`, for this.
+
+## It Is Per Inbound
+
+The option sits in an inbound's own `streamSettings`, so each inbound can have its own. One Xray can serve an inbound at 100 Mbps and one at 10 Mbps, and each caps its own queue. Users of one inbound are all covered by its cap.
+
+```json
+{
+  "tag": "in-10m",
+  "streamSettings": {
+    "sockopt": {
+      "customSockopt": [
+        { "system": "linux", "network": "tcp", "level": "6", "opt": "25", "value": "32768", "type": "int" }
+      ]
+    }
+  }
+}
+```
+
+One value, `32768`, suits every speed. A larger value only brings the loss back.
+
+## The Shape Must Be Exact
+
+Xray accepts a wrong `customSockopt` as a valid config and then never applies it. A mistyped cap looks exactly like no cap. Every field is a string, and `level` and `opt` are numbers:
+
+| Field | Must be | Does not work |
+| ----- | ------- | ------------- |
+| `system` | exactly `linux` | `Linux`, ` linux ` |
+| `network` | exactly `tcp` | missing, `udp` |
+| `level` | `"6"` | `"IPPROTO_TCP"` |
+| `opt` | `"25"` | `"TCP_NOTSENT_LOWAT"` |
+| `value` | a number in bytes | `0` |
+
+Names decode to zero and the option never applies. Xray logs `failed to set CustomSockopt` at debug level, while `xray -test` still says the config is fine.
+
+## Download And Upload Are Different
+
+The cap is a send-side option, so it has to be on the socket that sends toward the slow side.
+
+- **Download** leaves Xray on the inbound's socket. The inbound's cap is enough.
+- **Upload** comes in on the inbound and leaves Xray on an **outbound** socket toward the origin. The inbound's cap never reaches that socket. With the cap on the inbound alone an upload holds the same 2.5 MB as with no cap; the outbound needs the cap too.
+
+## What RayLimit Does About It
+
+Nothing in the Xray config, by design. Panels rebuild the config from their own database, so a change written into the file would be overwritten on the next user edit, and RayLimit has to work with every panel.
+
+Instead `limit --inbound <tag>` reads the inbound's config and ends with a `Buffer` section:
+
+- the inbound has the cap: confirmed, with its value
+- it does not: the exact snippet to add, and for upload the outbound to add it to
+- the config could not be read, or no inbound has that tag: it says so, and does not guess
+
+Add the snippet, restart Xray, and run the same command again. It reads the inbound afresh and must now report the cap. If your panel has a place for custom `streamSettings` per inbound, put it there so it survives the panel's next rewrite.
+
+## What Is Not Proven Yet
+
+The numbers above are measured on loopback, which shows that the cap binds and that it is per inbound. How much it saves on a real link with a real RTT has to be measured on the server: it depends on the client's round-trip time and how often clients drop.

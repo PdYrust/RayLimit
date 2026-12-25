@@ -145,3 +145,106 @@ func firstLine(s string) string {
 	s, _, _ = strings.Cut(s, "\n")
 	return s
 }
+
+// A link to a page that does not exist, or to a heading that was renamed,
+// is a dead end for the reader and nothing warns about it. This resolves
+// every relative link in the docs against the real files and headings.
+func TestDocumentedLinksResolve(t *testing.T) {
+	root := filepath.Join("..", "..", "docs-site", "pages")
+	pages, err := filepath.Glob(filepath.Join(root, "**", "*.mdx"))
+	if err != nil || len(pages) < 10 {
+		t.Fatalf("find docs pages: %v (%d pages)", err, len(pages))
+	}
+	// The anchor of a heading is Next.js/Nextra's slug: lower case, punctuation
+	// removed, spaces as dashes.
+	headings := map[string]map[string]bool{}
+	for _, page := range pages {
+		set := map[string]bool{}
+		for _, line := range strings.Split(readFile(t, page), "\n") {
+			if h, ok := headingSlug(line); ok {
+				set[h] = true
+			}
+		}
+		headings[filepath.Clean(page)] = set
+	}
+	checked, broken := 0, 0
+	for _, page := range pages {
+		dir := filepath.Dir(page)
+		for _, m := range regexp.MustCompile(`\]\(([^)#\s]+)(#[^)\s]+)?\)`).FindAllStringSubmatch(readFile(t, page), -1) {
+			target, anchor := m[1], m[2]
+			if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "mailto:") {
+				continue
+			}
+			checked++
+			candidate := target
+			if strings.HasPrefix(target, "/") {
+				candidate = filepath.Join(root, strings.TrimPrefix(target, "/"))
+			} else {
+				candidate = filepath.Join(dir, target)
+			}
+			var resolved string
+			for _, c := range []string{candidate, candidate + ".mdx", filepath.Join(candidate, "index.mdx")} {
+				if info, err := os.Stat(c); err == nil && !info.IsDir() {
+					resolved = c
+					break
+				}
+			}
+			if resolved == "" {
+				t.Errorf("%s links to %q, which does not exist", filepath.Base(page), target)
+				broken++
+				continue
+			}
+			if anchor != "" && !headings[filepath.Clean(resolved)][strings.TrimPrefix(anchor, "#")] {
+				t.Errorf("%s links to %s%s, and that page has no such heading", filepath.Base(page), target, anchor)
+				broken++
+			}
+		}
+	}
+	if checked < 30 {
+		t.Fatalf("expected to check dozens of links, checked %d; did the docs move?", checked)
+	}
+	if broken != 0 {
+		t.Fatalf("%d broken link(s) in the docs", broken)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// headingSlug returns the anchor for a markdown heading line.
+func headingSlug(line string) (string, bool) {
+	if !strings.HasPrefix(line, "#") {
+		return "", false
+	}
+	text := line[len("#"):]
+	for strings.HasPrefix(text, "#") || strings.HasPrefix(text, " ") {
+		text = text[1:]
+	}
+	// Only the heading text; drop a trailing closing hash.
+	text = strings.TrimSpace(text)
+	lower := strings.ToLower(text)
+	lower = strings.ReplaceAll(lower, "`", "")
+	var slug strings.Builder
+	lastDash := false
+	for _, r := range lower {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+			slug.WriteRune(r)
+			lastDash = false
+		case r == ' ':
+			if !lastDash {
+				slug.WriteRune('-')
+				lastDash = true
+			}
+		default:
+			// punctuation is dropped
+		}
+	}
+	return strings.Trim(slug.String(), "-"), true
+}

@@ -7,6 +7,7 @@ RayLimit stays understandable because the product model is small and explicit:
 - plan one direction at a time
 - compare host state when possible
 - execute only on concrete evidence
+- keep what was executed in place with the daemon
 
 ## The Product Ideas That Matter Most
 
@@ -30,6 +31,14 @@ RayLimit is not “apply only.” The same request can produce:
 - `no_op` when the correct state is already present
 - `replace` when observed state exists but differs from the desired state
 - `remove` when managed state exists without a desired state
+
+### A Limit Means "Should Be", Not "Was Once"
+
+A `limit --execute` stores the limit as a rule. The daemon re-runs the rules every few seconds, so a client who connects later is limited, a limit survives a restart, and the limit of a client who went offline is released. The daemon acts only where the question has one answer: with no Xray running, or more than one, it skips the rule and says why. See [daemon](/commands/daemon).
+
+### A Limit Is Not The Same As No Waste
+
+A speed limit caps how fast a client downloads. It does not stop the server pulling more than the client has received, and that difference is traffic paid for and never used. The `Buffer` section of a `limit --inbound` report says whether an inbound caps that queue. See [Traffic Loss](/core-concepts/traffic-loss).
 
 ## Why The Families Behave Differently
 

@@ -1,6 +1,6 @@
 # Quick Start
 
-This page walks through the intended operator flow from runtime discovery to a concrete limiter plan. It is the fastest way to understand how RayLimit behaves in practice.
+This page walks through the intended operator flow from runtime discovery to a limit that stays in place. It is the fastest way to understand how RayLimit behaves in practice.
 
 ## 1. Discover Candidate Runtimes
 
@@ -71,6 +71,14 @@ sudo raylimit limit --pid 1234 --outbound proxy-out --device eth0 --direction up
 
 Inbound and outbound stay conservative until RayLimit can derive a concrete selector from readable runtime configuration.
 
+One inbound with many users is the common case for a panel. Give each user of it a speed of their own:
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720
+```
+
+RayLimit asks Xray who is on that inbound and plans one limit per user. The inbound's protocol must expose a user list (VLESS, VMess, Trojan); see [Limiters › Inbound](../limiters/inbound#per-user-limits-within-one-inbound).
+
 ## 8. Read The Dry-Run Report Correctly
 
 Before adding `--execute`, look at:
@@ -86,7 +94,11 @@ If the path is blocked, RayLimit is telling you that the selector or observed st
 
 If the path is already correct, the command can become a no-op. If the path exists but differs, the command can move into a replacement or reapply path instead of pretending the old state is fine.
 
-## 9. Execute Only After The Preview Looks Honest
+## 9. Read The Buffer Section
+
+With `--inbound`, the report ends with `Buffer`. It says whether the inbound caps the data Xray queues for a slow client. Without a cap, Xray pulls about 2.5 MB per connection that the client has not received yet, and that traffic is lost if the client drops. When the cap is missing the report prints the config that adds it, per inbound; see [Traffic Loss](../reference/troubleshooting#traffic-loss-the-buffer-section-of-limit).
+
+## 10. Execute Only After The Preview Looks Honest
 
 ```bash
 sudo raylimit limit --pid 1234 --outbound proxy-out --device eth0 --direction upload --rate 2048 --execute
@@ -99,7 +111,9 @@ Use live execution only when:
 - the observed state is understandable
 - the plan matches what you intend to change
 
-## 10. Remove Managed State Conservatively
+`--execute` also stores the command as a rule. The daemon, which the installer starts as `raylimit.service`, then keeps that limit in place: a user who connects tomorrow is limited without anyone typing anything, and the limit is still there after Xray or the server restarts. For a limit that should apply once and not be kept, add `--once`.
+
+## 11. Remove Managed State Conservatively
 
 ```bash
 sudo raylimit limit --pid 1234 --ip 203.0.113.10 --device eth0 --direction upload --remove
@@ -108,9 +122,9 @@ sudo raylimit limit --pid 1234 --ip all --ip-aggregation per_ip --device eth0 --
 sudo raylimit limit --pid 1234 --ip all --device eth0 --direction upload --remove
 ```
 
-Remove uses the same runtime and subject selection model as apply. Shared remove deletes the shared all-IP baseline. `per_ip` remove is limited to the client IPs currently proven by live evidence and performs shared root-qdisc cleanup only when the current visible client IP set proves that cleanup is safe.
+Remove uses the same runtime and subject selection model as apply. `--remove --execute` also takes the stored rule away, so the daemon stops keeping that limit. Shared remove deletes the shared all-IP baseline. `per_ip` remove is limited to the client IPs currently proven by live evidence and performs shared root-qdisc cleanup only when the current visible client IP set proves that cleanup is safe.
 
-## 11. Remember That Direction Is Separate
+## 12. Remember That Direction Is Separate
 
 RayLimit plans one direction at a time:
 
@@ -120,3 +134,5 @@ sudo raylimit limit --pid 1234 --ip all --device eth0 --direction download --rat
 ```
 
 If you want both upload and download control, run both commands explicitly.
+
+They are stored as two rules, and the daemon keeps both. The `Buffer` section is also per direction: for upload it checks the outbounds too, because upload leaves Xray on a different socket.

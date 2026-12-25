@@ -36,6 +36,7 @@ Two consequences:
 
 - `inspect` can run without selectors and show every discovered target
 - `limit` requires exactly one runtime
+- a rule stored for the daemon may leave the runtime out: the daemon finds it on every pass, and with more than one Xray the rule must name one
 - `--pid` and `--container` cannot be combined
 - `--source=docker_container` cannot be used with `--pid`
 - `--source=host_process` cannot be used with `--container`
@@ -64,6 +65,21 @@ Select by discovered name:
 sudo raylimit inspect --name edge-eu
 sudo raylimit limit --name edge-eu --inbound api-in --device eth0 --direction upload --rate 2048
 ```
+
+`--name` matches any of three things about a runtime, exactly:
+
+- its name, which for a host Xray is the binary's name and for a container its container name
+- the config it runs, for example `/etc/xray/config.json`
+- the binary it runs, for example `/usr/local/bin/xray`
+
+The name alone is often not enough. Every Xray on the host is named `xray`, so with two of them `--name xray` selects both and `limit` stops and asks you to be more specific. The config path does tell them apart, and it stays the same across a restart:
+
+```bash
+sudo raylimit discover
+sudo raylimit limit --name /var/lib/marzban/config.json --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+`discover` lists each runtime's config paths, so read them from there. A path is matched exactly, never as a prefix.
 
 Inspect every runtime from one discovery source:
 

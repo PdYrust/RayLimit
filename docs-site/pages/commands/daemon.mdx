@@ -74,7 +74,22 @@ With no Xray running, every rule is skipped until one is.
 | ---- | -------------------- | ------- |
 | `--interval <duration>` | `RAYLIMIT_DAEMON_INTERVAL` | Time between passes (default `5s`, minimum `500ms`) |
 | `--once` | | Run one pass, print it, and exit |
-| `--rules <file>` | `RAYLIMIT_RULES_FILE`, or `rules.json` under `RAYLIMIT_STATE_DIR` | Where the rules live (default `/var/lib/raylimit/rules.json`) |
+| `--rules <file>` | `RAYLIMIT_RULES_FILE` | Where the rules live (default `rules.json` inside `RAYLIMIT_STATE_DIR`, else `/var/lib/raylimit/rules.json`) |
+
+`RAYLIMIT_STATE_DIR` (default `/var/lib/raylimit`) is also where the installer puts the directory and where `limit --execute` writes, so setting it moves the rules for the command and the daemon together.
+
+The rules file is one JSON document. It is safe to read; the daemon and `limit` rewrite it atomically, so a crash midway leaves either the old rules or the new ones:
+
+```json
+{
+  "version": 1,
+  "rules": [
+    { "args": ["--inbound", "in-10m", "--per-ip", "--device", "eth0", "--direction", "download", "--rate", "1310720"] }
+  ]
+}
+```
+
+A rule is the `limit` command's own arguments. If the file is corrupt the daemon refuses to run rather than read it as empty, because starting from empty would take every limit away.
 
 ## Running As A Service
 
@@ -85,14 +100,29 @@ systemctl status raylimit.service
 sudo raylimit daemon --once
 ```
 
-The service runs the daemon with only `CAP_NET_ADMIN` for shaping plus what it needs to read `/proc` and Xray configs owned by another user, on a read-only system except for the state directory. To install the command without the service, or to install the service without starting it:
+The service runs the daemon with only `CAP_NET_ADMIN` for shaping, plus what it needs to read `/proc` and Xray configs owned by another user, on a read-only system except for the state directory. It is restarted if it exits, and it stops cleanly on `SIGTERM`. To install the command without the service, or to install the service without starting it:
 
 ```bash
 sudo ./scripts/install.sh --no-service
 sudo ./scripts/install.sh --no-start
 ```
 
+## What The Daemon Logs
+
+A daemon that is doing its job has nothing to say every five seconds, so a quiet pass is logged only when the outcome changes. A rule that fails or is skipped is an error and is written the moment it starts, so the line that matters is not buried.
+
+```bash
+sudo journalctl -u raylimit.service -n 20
+```
+
+To see one pass in full, with the reason for every skipped or failed rule, run it by hand:
+
+```bash
+sudo raylimit daemon --once
+```
+
 ## What The Daemon Does Not Do Yet
 
-- **Rules removed by hand.** If the rules file is edited by hand while the daemon is running, a removed rule stops being applied, but a limit it already made stays until its client goes offline. Use `limit --remove --execute`.
-- **Limits made before the daemon started.** A limit that was applied before the daemon ran is released the next time its client is limited and leaves again. It is harmless until then.
+- **Limits made before it started.** A limit applied before the daemon ran is released the next time its client is limited and leaves again. It is harmless until then.
+- **A rule removed by editing the file.** If `rules.json` is edited by hand while the daemon is running, a removed rule stops being applied, but a limit it already made stays until its client goes offline. Use `limit --remove --execute`, which takes the rule away and removes the limit in one step.
+- **Without a mark or online tracking.** A rule needs the same evidence as the command that made it: a socket mark for `--ip all`, and online tracking for the per-IP forms. The daemon does not add either to the Xray config. Until it is there the rule is reported as failing, with the reason.

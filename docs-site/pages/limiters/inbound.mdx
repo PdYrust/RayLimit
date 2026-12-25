@@ -1,6 +1,6 @@
 # Inbound
 
-The inbound limiter shapes traffic selected by one runtime-local inbound tag.
+The inbound limiter shapes traffic selected by one runtime-local inbound tag, or, with `--per-ip`, each user of one inbound separately.
 
 ## When To Use Inbound
 
@@ -9,6 +9,7 @@ Choose `inbound` when the listener path is the operational boundary you actually
 - one API listener needs its own cap
 - one public entry path needs different treatment from the rest of the runtime
 - client IP alone is not the correct identity
+- one inbound should give each of its users a speed of their own (`--per-ip`)
 
 ## What It Selects
 
@@ -75,6 +76,37 @@ Remove the managed inbound state:
 ```bash
 sudo raylimit limit --pid 1234 --inbound api-in --device eth0 --direction upload --remove
 ```
+
+## Per-User Limits Within One Inbound
+
+One inbound often carries many users who should each get their own speed, not share one cap. `--per-ip` gives every user of the inbound a separate limit at the requested rate:
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720
+```
+
+RayLimit asks Xray which users the inbound has, finds the IP each one is online from, and plans one limit per user. A user who is offline this time is simply not limited; with the daemon installed, they are limited when they come online. Users of another inbound are never touched.
+
+The difference between the two per-IP forms:
+
+| Command | Who gets a limit | Needs |
+| -------- | ---------------- | ----- |
+| `--inbound <tag> --per-ip` | every user of that one inbound | an inbound whose protocol exposes a user list, and online tracking |
+| `--ip all --ip-aggregation per_ip` | every client IP visible on the runtime, whichever inbound they came through | online tracking |
+
+`--per-ip` needs a protocol that exposes its user list: VLESS, VMess, or Trojan. A SOCKS or `dokodemo-door` inbound does not, and the command stops with `inbound "<tag>" exposes no users` rather than guessing. It also needs Xray to be tracking who is online; without that the report says `no_sessions` and names the setting to turn on (see [No online users](../reference/troubleshooting#no-online-users-or-statsuseronline-service-not-enabled)).
+
+Execute it, and store it for the daemon, the same way as any other limit:
+
+```bash
+sudo raylimit limit --pid 1234 --inbound in-10m --per-ip --device eth0 --direction download --rate 1310720 --execute
+```
+
+## Traffic Loss: Check The Buffer Section
+
+A limit sets the speed a client gets. It does not stop the server pulling more than the client has received: Xray fetches from the origin at the server's speed and queues whatever the client has not taken yet, about 2.5 MB per connection. If the client drops, that traffic is paid for and never used.
+
+Every `limit --inbound` report ends with a `Buffer` section that says whether the inbound caps that queue, and prints the config that adds the cap when it does not. The cap is per inbound, so an inbound at 10 Mbps and one at 1 Mbps can each carry their own in one Xray. See [Traffic Loss](../reference/troubleshooting#traffic-loss-the-buffer-section-of-limit).
 
 ## When Not To Use Inbound
 
